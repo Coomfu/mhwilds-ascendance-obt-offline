@@ -13,13 +13,23 @@
 3. 等待约 40 秒进入标题画面，选择“开始游戏”，再选择“单人在线”。
 4. 如果出错，请保留并发送 mhws_offline\steam_shim_calls.log。
 
-二、用 Steam 启动（可使用 Steam 手柄配置）
-1. 在 Steam 库中点击“添加游戏” -> “添加非 Steam 游戏”。
-2. 点击“浏览”，选择 demo 根目录里的 Play_Offline.exe，然后添加。
-3. 从 Steam 库启动这个“Play_Offline”条目。
-4. 启动后 Play_Offline.exe 会保持后台等待，直到游戏退出，以维持 Steam 对该游戏会话的识别。
-5. 在该非 Steam 游戏的控制器设置里即可配置 Steam Input 手柄方案。
-   如果 Steam 没有识别到手柄，请确认是从 Steam 启动 Play_Offline.exe，而不是从桌面单独启动。
+二、用 Steam 启动（支持 Steam Input 手柄）
+1. 保持 Steam 客户端运行并已登录；完全退出游戏后再继续。
+2. 在 Steam 库中点击“添加游戏” -> “添加非 Steam 游戏”。
+3. 点击“浏览”，选择 demo 根目录里的 Play_Offline.exe，然后添加。
+4. 从 Steam 库启动这个“Play_Offline”条目。
+5. 启动后 Play_Offline.exe 会保持后台等待，直到游戏退出，以维持 Steam 对该游戏会话的识别。
+6. 打开 Steam “设置 -> 控制器”，确认已启用手柄对应的 Steam Input。
+   游戏实际按 AppID 3065170 初始化 Steam，因此默认手柄布局和自定义配置以库中的
+   “Monster Hunter Wilds: Ascendance Beta test”条目为准：
+   右键该条目 -> 属性 -> 控制器 -> 启用 Steam 输入并选择/编辑布局。
+   如有需要，也可以给 Play_Offline 快捷方式同时启用 Steam 输入。
+7. 如果手柄仍无反应，请确认 Steam 客户端仍在运行，并查看
+   mhws_offline\steam_shim_calls.log 启动阶段是否出现：
+     REAL STEAM SteamAPI_Init -> 1
+     EXPORT FindOrCreateUserInterface ... SteamInput006 -> ... (real SteamInput)
+   若显示 original module unavailable、SteamAPI_Init -> 0 或 offline stub，
+   说明原版 Steam 初始化失败，请检查 Steam 登录状态后重试。
 
 三、这个包是什么
 - 这是一个进程内离线兼容层，运行方式类似 MOD：只需要解压到游戏目录，
@@ -27,6 +37,8 @@
 - 包内不包含、也不会替换原版 steam_api64.dll；请保持 demo 目录里的
   steam_api64.dll 为原版文件。
 - 所有登录、大厅、通知 WebSocket 等响应都由 mhws_steam_shim.dll 在本机进程内处理。
+- 游戏账号、存档和网络仍由离线兼容层接管；SteamInput006 会优先转发到 demo 原版
+  steam_api64.dll 的真实 Steam 输入接口，只有原版 Steam 初始化失败时才回退为空实现。
 - 当前只适合单人离线研究使用，不具备真实联机功能。
 
 四、存档位置
