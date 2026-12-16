@@ -29,6 +29,7 @@ if exist "%LOG%" del /q "%LOG%" >nul 2>nul
 
 echo 正在启动 Monster Hunter Wilds: Ascendance 离线模式...
 echo 注入完成后游戏窗口会自动出现，请等待约 40 秒进入标题画面。
+echo 已启用本地手柄输入模式（/HID/UseISteamInput:False）。
 echo.
 
 "%LAUNCHER%" "%GAME_EXE%" "%SHIM%" "%LOG%"
