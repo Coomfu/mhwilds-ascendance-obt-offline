@@ -18,7 +18,7 @@
 4. 等待约 40 秒进入标题画面，选择 **开始游戏** → **单人在线**。
 5. 如需排查问题，请查看 `mhws_offline\steam_shim_calls.log`。
 
-> 如果之前放过 `dinput8.dll` 等代理 DLL，请先从 demo 根目录删除。不要直接启动 Steam 库中的原测试条目，测试期结束后 Steam 可能以“游戏尚未发行”为由拦截。需要从 Steam 大屏启动或配置手柄映射时，请把 `Play_Offline.exe` 添加为“非 Steam 游戏”。
+> 本 MOD 本身不需要 `dinput8.dll`，但可以与 REFramework 共存。不要直接启动 Steam 库中的原测试条目，测试期结束后 Steam 可能以“游戏尚未发行”为由拦截。需要从 Steam 大屏启动或配置手柄映射时，请把 `Play_Offline.exe` 添加为“非 Steam 游戏”。
 
 ## 手柄支持
 
@@ -31,6 +31,14 @@
 INJECT game_args=/HID/UseISteamInput:False
 NATIVE INPUT mode active; real SteamInput bridge disabled
 ```
+
+## REFramework / 模组加载器
+
+- 支持与本离线启动器同时使用；已确认 **REFramework Nightly 01471**（revision `8dc5fef4b7dd53d30543c7df84d231e776b5e518`）可配合本 MOD 正常运行。
+- 将适配本 OBT Demo 的官方 `dinput8.dll` 解压到 demo 根目录（与 `MonsterHunterWilds.exe` 同级），然后照常运行 `Play_Offline.exe`，不要从 Steam 原测试条目启动。
+- 进入游戏后按 `Insert` 打开或关闭 REFramework 菜单。
+- 不要使用其他游戏或早期版本的 `dinput8.dll`，旧版可能导致无响应或 `UpdateTransform` 崩溃。如果之前装过旧版 REFramework，建议先删除 demo 根目录下的 `_storage_` 缓存和旧 `re2_framework_log*.txt` 后再放入新版。
+- 本发布包不包含 `dinput8.dll`，需要自行下载官方 REFramework Nightly 01471 或更新版本。
 
 ## 工作原理
 

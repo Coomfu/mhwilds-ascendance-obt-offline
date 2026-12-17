@@ -19,10 +19,15 @@ Monster Hunter Wilds: Ascendance OBT 离线启动包
    游戏会跳过 SteamInput006，直接使用本地/系统手柄输入（XInput/DirectInput/HID）。
    因此不需要启用或配置 Steam Input，也不需要把游戏伪装成已发行状态。
 2. 可以把 Play_Offline.exe 添加到 Steam 作为“非 Steam 游戏”后启动，方便在大屏模式或手柄菜单中打开。
-3. 不要直接启动 Steam 库里的原测试条目，也不要放入 dinput8.dll 等额外代理 DLL；
-   测试期结束后 Steam 可能拦截原条目，额外 DLL 也可能触发校验。
-   如果之前放过 dinput8.dll，请从 demo 根目录删除。
-4. 手柄插入后应能被游戏直接识别；如果仍无反应，可先检查 Windows 是否识别到该控制器，
+3. 不要直接启动 Steam 库里的原测试条目；测试期结束后 Steam 可能以“游戏尚未发行”为由拦截。
+4. REFramework / 模组加载器：本 MOD 本身不需要 dinput8.dll，但可以与 REFramework 共存。
+   请使用适配本 OBT Demo 的官方 REFramework 版本（推荐 Nightly 01471 或更新版本）的 dinput8.dll，
+   放到 demo 根目录（与 MonsterHunterWilds.exe 同级），再通过 Play_Offline.exe 启动。
+   进入游戏后按 Insert 打开或关闭 REFramework 菜单。
+   不要使用其他游戏或早期版本的 dinput8.dll，旧版可能导致无响应或崩溃；
+   如果之前装过旧版 REFramework，建议先删除 demo 根目录下的 _storage_ 缓存和旧日志。
+   本发布包不包含 dinput8.dll，需要自行下载对应的 REFramework。
+5. 手柄插入后应能被游戏直接识别；如果仍无反应，可先检查 Windows 是否识别到该控制器，
    再查看 mhws_offline\steam_shim_calls.log 启动阶段是否出现：
      INJECT game_args=/HID/UseISteamInput:False
      NATIVE INPUT mode active; real SteamInput bridge disabled
