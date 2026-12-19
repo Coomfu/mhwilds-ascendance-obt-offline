@@ -464,9 +464,8 @@ int wmain(int argc, wchar_t** argv) {
     SetEnvironmentVariableW(L"SteamGameId", L"3065170");
     SetEnvironmentVariableW(L"MHWS_SHIM_LOG", shimLog.c_str());
 
-    const std::wstring gameArgs = L"/HID/UseISteamInput:False";
-    AppendUtf8LineToFile(shimLog, L"INJECT game_args=" + gameArgs + L"\r\n");
-    const std::wstring gameCommandLine = L"\"" + exePath + L"\" " + gameArgs;
+    AppendUtf8LineToFile(shimLog, L"INJECT game_args=(none)\r\n");
+    const std::wstring gameCommandLine = L"\"" + exePath + L"\"";
     std::vector<wchar_t> commandLine(gameCommandLine.begin(), gameCommandLine.end());
     commandLine.push_back(L'\0');
     STARTUPINFOW startup{};

@@ -1,13 +1,17 @@
 #include <windows.h>
+#include <SDL3/SDL_gamepad.h>
+#include <SDL3/SDL_hints.h>
+#include <SDL3/SDL_init.h>
 #include <winhttp.h>
-#include <winreg.h>
 #include <bcrypt.h>
 #include <psapi.h>
 #include <intrin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -66,7 +70,6 @@ std::vector<std::string> g_interfaceNames;
 uint32_t g_callCounts[kMaxInterfaces][kMethodsPerInterface]{};
 int g_interfaceKinds[kMaxInterfaces]{};
 ULONGLONG g_startTick = 0;
-bool g_nativeInputOnly = false;
 char g_installDir[1024]{};
 std::wstring g_installDirW;
 std::wstring g_remoteRoot;
@@ -1235,26 +1238,6 @@ void LogLine(const char* format, ...) {
     std::vfprintf(g_log, format, args);
     va_end(args);
     std::fflush(g_log);
-}
-
-bool CommandLineRequestsNativeInput() {
-    const wchar_t* commandLine = GetCommandLineW();
-    if (!commandLine) {
-        return false;
-    }
-    constexpr const wchar_t* kNeedle = L"/hid/useisteaminput:false";
-    const size_t needleLength = wcslen(kNeedle);
-    for (const wchar_t* cursor = commandLine; *cursor; ++cursor) {
-        size_t index = 0;
-        while (index < needleLength && cursor[index] &&
-               towlower(cursor[index]) == kNeedle[index]) {
-            ++index;
-        }
-        if (index == needleLength) {
-            return true;
-        }
-    }
-    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -4475,6 +4458,8 @@ void* MakeStub(uint32_t interfaceId, uint32_t methodIndex) {
     return stub;
 }
 
+void InstallSteamInputVTable(void** vtable);
+
 FakeObject* GetOrCreateInterface(const char* version) {
     if (!version || !*version) {
         return nullptr;
@@ -4513,6 +4498,9 @@ FakeObject* GetOrCreateInterface(const char* version) {
     object->interfaceId = interfaceId;
     object->reserved = 0;
     g_interfaceKinds[interfaceId] = ClassifyInterface(name);
+    if (g_interfaceKinds[interfaceId] == IK_INPUT && name == "SteamInput006") {
+        InstallSteamInputVTable(vtable);
+    }
     g_interfaceNames.push_back(name);
     g_interfaces.emplace(name, object);
     LogLine("INTERFACE id=%u name=%s object=%p vtable=%p\n", interfaceId, name.c_str(),
@@ -4520,493 +4508,1354 @@ FakeObject* GetOrCreateInterface(const char* version) {
     return object;
 }
 
-using RealSteamInitFn = bool (__cdecl *)();
-using RealSteamVoidFn = void (__cdecl *)();
-using RealSteamSteamInputV006Fn = void* (__cdecl *)();
-using RealOutputDebugStringAFn = void (WINAPI *)(LPCSTR);
-using RealOutputDebugStringWFn = void (WINAPI *)(LPCWSTR);
-using SteamCreateInterfaceFn = void* (__cdecl *)(const char*, int*);
-using SteamCreatePipeFn = uint32_t (__fastcall *)(void*);
-using SteamConnectGlobalUserFn = uint32_t (__fastcall *)(void*, uint32_t);
-using SteamGetInterfaceFn = void* (__fastcall *)(void*, uint32_t, uint32_t, const char*);
-using SteamReleaseUserFn = void (__fastcall *)(void*, uint32_t, uint32_t);
-using SteamReleasePipeFn = void (__fastcall *)(void*, uint32_t);
-using SteamInputRunFrameFn = void (__fastcall *)(void*);
+// ---------------------------------------------------------------------------
+// Offline SteamInput006 backend.
+//
+// The game always talks to this in-process implementation. DualSense HID is
+// preferred when present (buttons, sticks, triggers, touchpad and motion);
+// otherwise the first connected XInput controller is used as an Xbox layout.
+// ---------------------------------------------------------------------------
 
-RealOutputDebugStringAFn g_origRealOutputDebugStringA = nullptr;
-RealOutputDebugStringWFn g_origRealOutputDebugStringW = nullptr;
+constexpr float kInputPi = 3.14159265358979323846f;
 
-void WINAPI HookRealOutputDebugStringA(LPCSTR text) {
-    if (text) {
-        std::string message(text);
-        while (!message.empty() && (message.back() == '\n' || message.back() == '\r')) {
-            message.pop_back();
-        }
-        if (!message.empty()) {
-            LogLine("REAL STEAM DBG: %s\n", message.c_str());
-        }
-    }
-    if (g_origRealOutputDebugStringA &&
-        g_origRealOutputDebugStringA != &HookRealOutputDebugStringA) {
-        g_origRealOutputDebugStringA(text);
-    }
-}
-
-void WINAPI HookRealOutputDebugStringW(LPCWSTR text) {
-    if (text) {
-        const std::string message = WideToUtf8(text);
-        if (!message.empty()) {
-            LogLine("REAL STEAM DBG(W): %s\n", message.c_str());
-        }
-    }
-    if (g_origRealOutputDebugStringW &&
-        g_origRealOutputDebugStringW != &HookRealOutputDebugStringW) {
-        g_origRealOutputDebugStringW(text);
-    }
-}
-
-void PatchRealDebugOutputImports(HMODULE module) {
-    if (!module) {
-        return;
-    }
-    auto* base = reinterpret_cast<BYTE*>(module);
-    auto* dosHeader = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
-    if (dosHeader->e_magic != IMAGE_DOS_SIGNATURE) {
-        return;
-    }
-    auto* ntHeaders = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dosHeader->e_lfanew);
-    if (ntHeaders->Signature != IMAGE_NT_SIGNATURE) {
-        return;
-    }
-    const auto& importDir =
-        ntHeaders->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (importDir.VirtualAddress == 0 || importDir.Size == 0) {
-        return;
-    }
-    auto* descriptor = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + importDir.VirtualAddress);
-    int installed = 0;
-    for (; descriptor->Name != 0; ++descriptor) {
-        const char* dllName = reinterpret_cast<const char*>(base + descriptor->Name);
-        if (_stricmp(dllName, "KERNEL32.dll") != 0 &&
-            _stricmp(dllName, "KERNELBASE.dll") != 0) {
-            continue;
-        }
-        const DWORD nameThunkRva =
-            descriptor->OriginalFirstThunk ? descriptor->OriginalFirstThunk : descriptor->FirstThunk;
-        auto* nameThunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + nameThunkRva);
-        auto* iatThunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + descriptor->FirstThunk);
-        for (; nameThunk->u1.Function != 0; ++nameThunk, ++iatThunk) {
-            if ((nameThunk->u1.Ordinal & IMAGE_ORDINAL_FLAG) != 0) {
-                continue;
-            }
-            auto* importByName =
-                reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + nameThunk->u1.AddressOfData);
-            const char* importName = reinterpret_cast<const char*>(importByName->Name);
-            void* replacement = nullptr;
-            RealOutputDebugStringAFn* aStorage = nullptr;
-            RealOutputDebugStringWFn* wStorage = nullptr;
-            if (std::strcmp(importName, "OutputDebugStringA") == 0) {
-                replacement = reinterpret_cast<void*>(&HookRealOutputDebugStringA);
-                aStorage = &g_origRealOutputDebugStringA;
-            } else if (std::strcmp(importName, "OutputDebugStringW") == 0) {
-                replacement = reinterpret_cast<void*>(&HookRealOutputDebugStringW);
-                wStorage = &g_origRealOutputDebugStringW;
-            } else {
-                continue;
-            }
-            void* original = reinterpret_cast<void*>(iatThunk->u1.Function);
-            if (original == replacement) {
-                continue;
-            }
-            DWORD oldProtect = 0;
-            if (!VirtualProtect(&iatThunk->u1.Function, sizeof(void*), PAGE_READWRITE,
-                                &oldProtect)) {
-                continue;
-            }
-            if (aStorage) {
-                *aStorage = reinterpret_cast<RealOutputDebugStringAFn>(original);
-            }
-            if (wStorage) {
-                *wStorage = reinterpret_cast<RealOutputDebugStringWFn>(original);
-            }
-            iatThunk->u1.Function = reinterpret_cast<ULONG_PTR>(replacement);
-            DWORD restoredProtect = 0;
-            VirtualProtect(&iatThunk->u1.Function, sizeof(void*), oldProtect,
-                           &restoredProtect);
-            ++installed;
-            LogLine("REAL STEAM debug hook installed %s in steam_api64 slot=%p old=%p new=%p\n",
-                    importName, &iatThunk->u1.Function, original, replacement);
-        }
-    }
-    if (installed > 0) {
-        LogLine("REAL STEAM debug hooks total=%d\n", installed);
-    }
-}
-
-std::wstring ReadSteamRegistryString(HKEY root, const wchar_t* subKey, const wchar_t* value) {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(root, subKey, 0, KEY_READ, &key) != ERROR_SUCCESS) {
-        return L"";
-    }
-    wchar_t buffer[1024]{};
-    DWORD type = 0;
-    DWORD size = sizeof(buffer);
-    const LONG rc = RegQueryValueExW(key, value, nullptr, &type,
-                                     reinterpret_cast<LPBYTE>(buffer), &size);
-    RegCloseKey(key);
-    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
-        return L"";
-    }
-    return std::wstring(buffer);
-}
-
-struct RealSteamBridge {
-    HMODULE module = nullptr;
-    RealSteamInitFn init = nullptr;
-    RealSteamVoidFn runCallbacks = nullptr;
-    RealSteamVoidFn shutdown = nullptr;
-    RealSteamSteamInputV006Fn steamInputV006 = nullptr;
-    bool probed = false;
-    bool tried = false;
-    bool ready = false;
-    int attempts = 0;
-    ULONGLONG lastAttemptTick = 0;
-    bool directAttempted = false;
-    bool directReady = false;
-    ULONGLONG directLastAttemptTick = 0;
-    HMODULE directModule = nullptr;
-    void* directClient = nullptr;
-    uint32_t directPipe = 0;
-    uint32_t directUser = 0;
-    void* directInput = nullptr;
+enum DigitalSource : uint8_t {
+    DS_NONE = 0,
+    DS_DPAD_UP,
+    DS_DPAD_DOWN,
+    DS_DPAD_LEFT,
+    DS_DPAD_RIGHT,
+    DS_FACE_NORTH,
+    DS_FACE_SOUTH,
+    DS_FACE_WEST,
+    DS_FACE_EAST,
+    DS_LEFT_SHOULDER,
+    DS_RIGHT_SHOULDER,
+    DS_LEFT_STICK_PUSH,
+    DS_RIGHT_STICK_PUSH,
+    DS_CREATE,
+    DS_OPTIONS,
+    DS_TOUCHPAD_CLICK,
+    DS_PS,
+    DS_MUTE,
 };
 
-std::mutex g_realSteamMutex;
-RealSteamBridge g_realSteam;
-size_t g_realSteamNextRetry = 0;
+enum AnalogSource : uint8_t {
+    AS_NONE = 0,
+    AS_LEFT_STICK,
+    AS_RIGHT_STICK,
+    AS_LEFT_TRIGGER,
+    AS_RIGHT_TRIGGER,
+    AS_TOUCHPAD,
+};
 
-void ProbeRealSteamLocked() {
-    if (g_realSteam.probed) {
-        return;
+#pragma pack(push, 1)
+
+struct InputDigitalActionData {
+    uint8_t state;
+    uint8_t active;
+};
+
+struct InputAnalogActionData {
+    int32_t mode;
+    float x;
+    float y;
+    uint8_t active;
+};
+
+#pragma pack(pop)
+
+struct InputMotionData {
+    float quatX;
+    float quatY;
+    float quatZ;
+    float quatW;
+    float accelX;
+    float accelY;
+    float accelZ;
+    float gyroX;
+    float gyroY;
+    float gyroZ;
+};
+
+static_assert(sizeof(InputDigitalActionData) == 2, "SteamInput digital ABI mismatch");
+static_assert(sizeof(InputAnalogActionData) == 13, "SteamInput analog ABI mismatch");
+static_assert(sizeof(InputMotionData) == 40, "SteamInput motion ABI mismatch");
+
+struct OfflineInputState {
+    bool connected = false;
+    bool dualSense = false;
+    uint8_t leftX = 128;
+    uint8_t leftY = 128;
+    uint8_t rightX = 128;
+    uint8_t rightY = 128;
+    uint8_t leftTrigger = 0;
+    uint8_t rightTrigger = 0;
+    bool up = false;
+    bool down = false;
+    bool left = false;
+    bool right = false;
+    bool square = false;
+    bool cross = false;
+    bool circle = false;
+    bool triangle = false;
+    bool l1 = false;
+    bool r1 = false;
+    bool l3 = false;
+    bool r3 = false;
+    bool create = false;
+    bool options = false;
+    bool touchpad = false;
+    bool ps = false;
+    bool mute = false;
+    uint8_t paddles = 0;
+    bool sdlPaddlePad = false;
+    float touchX = 0.0f;
+    float touchY = 0.0f;
+    bool touchActive = false;
+    float gyroX = 0.0f;
+    float gyroY = 0.0f;
+    float gyroZ = 0.0f;
+    float accelX = 0.0f;
+    float accelY = 0.0f;
+    float accelZ = 0.0f;
+};
+
+struct InputActionBinding {
+    DigitalSource hidDigital = DS_NONE;
+    DigitalSource xinputDigital = DS_NONE;
+    uint8_t hidPaddles = 0;
+    uint8_t xinputPaddles = 0;
+    AnalogSource hidAnalog = AS_NONE;
+    AnalogSource xinputAnalog = AS_NONE;
+};
+
+struct InputActionEntry {
+    uint64_t handle = 0;
+    std::string name;
+    InputActionBinding binding;
+};
+
+struct InputMappingProfile {
+    std::unordered_map<std::string, DigitalSource> digital;
+    std::unordered_map<std::string, AnalogSource> analog;
+    std::string paddleActions[4];
+
+    uint8_t PaddleMask(const std::string& action) const {
+        uint8_t mask = 0;
+        for (size_t index = 0; index < std::size(paddleActions); ++index) {
+            if (paddleActions[index] == action) {
+                mask |= 1u << index;
+            }
+        }
+        return mask;
     }
-    g_realSteam.probed = true;
-    HMODULE module = GetModuleHandleW(L"steam_api64.dll");
-    if (!module) {
-        module = LoadLibraryW(L"steam_api64.dll");
+};
+
+struct InputMappingConfig {
+    InputMappingProfile dualSense;
+    InputMappingProfile xinput;
+    bool loadedFromFile = false;
+};
+
+std::mutex g_frameInputMutex;
+OfflineInputState g_frameInput;
+float g_motionQuaternion[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+ULONGLONG g_lastRunFrameTick = 0;
+int g_lastBackendLogKey = -1;
+
+std::mutex g_inputActionMutex;
+std::unordered_map<std::string, InputActionEntry> g_digitalInputActions;
+std::unordered_map<std::string, InputActionEntry> g_analogInputActions;
+std::unordered_map<uint64_t, InputActionBinding> g_digitalActionBindings;
+std::unordered_map<uint64_t, InputActionBinding> g_analogActionBindings;
+uint64_t g_nextDigitalActionHandle = 0x443100000001ULL;
+uint64_t g_nextAnalogActionHandle = 0x413100000001ULL;
+uint32_t g_inputHandleLogs = 0;
+std::once_flag g_inputMappingOnce;
+InputMappingConfig g_inputMapping;
+
+struct XInputGamepad {
+    WORD buttons;
+    BYTE leftTrigger;
+    BYTE rightTrigger;
+    SHORT thumbLX;
+    SHORT thumbLY;
+    SHORT thumbRX;
+    SHORT thumbRY;
+};
+
+struct XInputState {
+    DWORD packetNumber;
+    XInputGamepad gamepad;
+};
+
+using XInputGetStateFn = DWORD(WINAPI*)(DWORD, XInputState*);
+XInputGetStateFn g_xinputGetState = nullptr;
+bool g_xinputLoadAttempted = false;
+
+void NoteInputMethodOnce(uint32_t bit, const char* label) {
+    static std::atomic<uint32_t> seenMask{0};
+    const uint32_t mask = 1u << bit;
+    if ((seenMask.fetch_or(mask) & mask) == 0) {
+        LogLine("STEAM INPUT first_call=%s\n", label);
     }
-    if (!module) {
-        LogLine("REAL STEAM original module unavailable err=%lu\n", GetLastError());
-        return;
-    }
-    g_realSteam.module = module;
-    wchar_t modulePath[MAX_PATH]{};
-    const DWORD modulePathLen = GetModuleFileNameW(module, modulePath, MAX_PATH);
-    if (modulePathLen > 0) {
-        LogLine("REAL STEAM module path=%s\n", WideToUtf8(modulePath).c_str());
-    }
-    wchar_t envValue[512]{};
-    for (const wchar_t* name : {L"SteamAppId", L"SteamGameId", L"SteamOverlayGameId"}) {
-        const DWORD len = GetEnvironmentVariableW(name, envValue, 512);
-        LogLine("REAL STEAM env %s=%s\n", WideToUtf8(name).c_str(),
-                len > 0 && len < 512 ? WideToUtf8(envValue).c_str() : "(unset)");
-    }
-    PatchRealDebugOutputImports(module);
-    g_realSteam.init = reinterpret_cast<RealSteamInitFn>(
-        GetProcAddress(module, "SteamAPI_Init"));
-    g_realSteam.runCallbacks = reinterpret_cast<RealSteamVoidFn>(
-        GetProcAddress(module, "SteamAPI_RunCallbacks"));
-    g_realSteam.shutdown = reinterpret_cast<RealSteamVoidFn>(
-        GetProcAddress(module, "SteamAPI_Shutdown"));
-    g_realSteam.steamInputV006 = reinterpret_cast<RealSteamSteamInputV006Fn>(
-        GetProcAddress(module, "SteamAPI_SteamInput_v006"));
-    LogLine("REAL STEAM module=%p init=%p run=%p shutdown=%p input=%p\n",
-            static_cast<void*>(module), reinterpret_cast<void*>(g_realSteam.init),
-            reinterpret_cast<void*>(g_realSteam.runCallbacks),
-            reinterpret_cast<void*>(g_realSteam.shutdown),
-            reinterpret_cast<void*>(g_realSteam.steamInputV006));
 }
 
-HMODULE FindSteamClientModuleLocked() {
-    HMODULE module = GetModuleHandleW(L"steamclient64.dll");
-    if (module) {
-        return module;
+std::string NormalizeInputActionName(const char* raw) {
+    if (!raw || !*raw) {
+        return std::string();
     }
-    std::wstring path = ReadSteamRegistryString(
-        HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"SteamClientDll64");
-    if (path.empty()) {
-        path = ReadSteamRegistryString(
-            HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"SteamClientDll");
+    std::string text(raw);
+    const size_t slash = text.find_last_of("/\\");
+    if (slash != std::string::npos) {
+        text.erase(0, slash + 1);
     }
-    if (!path.empty()) {
-        module = LoadLibraryW(path.c_str());
-        if (module) {
-            LogLine("REAL STEAM direct loaded steamclient from registry path\n");
-            return module;
-        }
-        LogLine("REAL STEAM direct registry steamclient load failed err=%lu\n", GetLastError());
-    }
-    const std::wstring steamPath =
-        ReadSteamRegistryString(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath");
-    if (!steamPath.empty()) {
-        const std::wstring candidate = steamPath + L"\\steamclient64.dll";
-        module = LoadLibraryW(candidate.c_str());
-        if (module) {
-            LogLine("REAL STEAM direct loaded steamclient from SteamPath\n");
-            return module;
+    std::string normalized;
+    normalized.reserve(text.size());
+    for (unsigned char ch : text) {
+        if (ch >= 'A' && ch <= 'Z') {
+            normalized.push_back(static_cast<char>(ch - 'A' + 'a'));
+        } else if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+            normalized.push_back(static_cast<char>(ch));
         }
     }
-    module = LoadLibraryW(L"steamclient64.dll");
-    if (module) {
-        LogLine("REAL STEAM direct loaded steamclient from default search path\n");
-    }
-    return module;
+    return normalized;
 }
 
-bool TryDirectSteamInputLocked(bool force) {
-    if (g_nativeInputOnly) {
-        return false;
+std::string CanonicalInputActionName(const char* raw) {
+    std::string key = NormalizeInputActionName(raw);
+    if (key.empty()) {
+        return key;
     }
-    if (g_realSteam.directReady && g_realSteam.directInput) {
+    if (key == "leftstick" || key == "move") {
+        return "axisl";
+    }
+    if (key == "rightstick" || key == "look" || key == "camera") {
+        return "axisr";
+    }
+    if (key == "touch" || key == "touchsurface") {
+        return "touchpad";
+    }
+    if (key == "lefttrigger" || key == "triggerleft" || key == "l2") {
+        return "analogl";
+    }
+    if (key == "righttrigger" || key == "triggerright" || key == "r2") {
+        return "analogr";
+    }
+    if (key == "dpadup" || key == "dpadnorth") {
+        return "lup";
+    }
+    if (key == "dpaddown" || key == "dpadsouth") {
+        return "ldown";
+    }
+    if (key == "dpadleft" || key == "dpadwest") {
+        return "lleft";
+    }
+    if (key == "dpadright" || key == "dpadeast") {
+        return "lright";
+    }
+    if (key == "triangle" || key == "facebuttontop" || key == "north") {
+        return "rup";
+    }
+    if (key == "cross" || key == "facebuttonbottom" || key == "south") {
+        return "rdown";
+    }
+    if (key == "square" || key == "facebuttonleft" || key == "west") {
+        return "rleft";
+    }
+    if (key == "circle" || key == "facebuttonright" || key == "east") {
+        return "rright";
+    }
+    if (key == "create" || key == "share" || key == "back" || key == "specialleft") {
+        return "cleft";
+    }
+    if (key == "options" || key == "start" || key == "menu" || key == "specialright") {
+        return "cright";
+    }
+    if (key == "touchpadclick" || key == "touchpadbutton") {
+        return "ccenter";
+    }
+    if (key == "leftstickpush" || key == "l3" || key == "leftthumb") {
+        return "lstickpush";
+    }
+    if (key == "rightstickpush" || key == "r3" || key == "rightthumb") {
+        return "rstickpush";
+    }
+    if (key == "leftshoulder" || key == "l1") {
+        return "ltrigtop";
+    }
+    if (key == "rightshoulder" || key == "r1") {
+        return "rtrigtop";
+    }
+    return key;
+}
+
+bool IsAnalogActionKey(const std::string& key) {
+    return key == "axisl" || key == "axisr" || key == "touchpad" ||
+           key == "analogl" || key == "analogr";
+}
+
+bool IsDigitalActionKey(const std::string& key) {
+    return key == "lup" || key == "ldown" || key == "lleft" || key == "lright" ||
+           key == "rup" || key == "rdown" || key == "rleft" || key == "rright" ||
+           key == "cleft" || key == "cright" || key == "ccenter" ||
+           key == "lstickpush" || key == "rstickpush" ||
+           key == "ltrigtop" || key == "rtrigtop";
+}
+
+const char* DigitalSourceName(DigitalSource source) {
+    switch (source) {
+        case DS_DPAD_UP:
+            return "DpadUp";
+        case DS_DPAD_DOWN:
+            return "DpadDown";
+        case DS_DPAD_LEFT:
+            return "DpadLeft";
+        case DS_DPAD_RIGHT:
+            return "DpadRight";
+        case DS_FACE_NORTH:
+            return "FaceNorth";
+        case DS_FACE_SOUTH:
+            return "FaceSouth";
+        case DS_FACE_WEST:
+            return "FaceWest";
+        case DS_FACE_EAST:
+            return "FaceEast";
+        case DS_LEFT_SHOULDER:
+            return "LeftShoulder";
+        case DS_RIGHT_SHOULDER:
+            return "RightShoulder";
+        case DS_LEFT_STICK_PUSH:
+            return "LeftStickPush";
+        case DS_RIGHT_STICK_PUSH:
+            return "RightStickPush";
+        case DS_CREATE:
+            return "Create";
+        case DS_OPTIONS:
+            return "Options";
+        case DS_TOUCHPAD_CLICK:
+            return "TouchpadClick";
+        case DS_PS:
+            return "PS";
+        case DS_MUTE:
+            return "Mute";
+        default:
+            return "None";
+    }
+}
+
+const char* AnalogSourceName(AnalogSource source) {
+    switch (source) {
+        case AS_LEFT_STICK:
+            return "LeftStick";
+        case AS_RIGHT_STICK:
+            return "RightStick";
+        case AS_LEFT_TRIGGER:
+            return "LeftTrigger";
+        case AS_RIGHT_TRIGGER:
+            return "RightTrigger";
+        case AS_TOUCHPAD:
+            return "Touchpad";
+        default:
+            return "None";
+    }
+}
+
+bool ParseDigitalSource(const std::string& key, DigitalSource& source) {
+    if (key == "none" || key == "off" || key == "disabled" || key == "unbound") {
+        source = DS_NONE;
         return true;
     }
-    const ULONGLONG now = GetTickCount64();
-    if (!force && g_realSteam.directAttempted &&
-        now - g_realSteam.directLastAttemptTick < 1000) {
-        return false;
+    if (key == "dpadup" || key == "up" || key == "dpadnorth") {
+        source = DS_DPAD_UP;
+        return true;
     }
-    g_realSteam.directAttempted = true;
-    g_realSteam.directLastAttemptTick = now;
-    HMODULE module = g_realSteam.directModule;
-    if (!module) {
-        module = FindSteamClientModuleLocked();
-        g_realSteam.directModule = module;
+    if (key == "dpaddown" || key == "down" || key == "dpadsouth") {
+        source = DS_DPAD_DOWN;
+        return true;
     }
-    if (!module) {
-        LogLine("REAL STEAM direct bridge: steamclient64.dll unavailable err=%lu\n",
-                GetLastError());
-        return false;
+    if (key == "dpadleft" || key == "left" || key == "dpadwest") {
+        source = DS_DPAD_LEFT;
+        return true;
     }
-    auto createInterface = reinterpret_cast<SteamCreateInterfaceFn>(
-        GetProcAddress(module, "CreateInterface"));
-    if (!createInterface) {
-        LogLine("REAL STEAM direct bridge: CreateInterface missing err=%lu\n", GetLastError());
-        return false;
+    if (key == "dpadright" || key == "right" || key == "dpadeast") {
+        source = DS_DPAD_RIGHT;
+        return true;
     }
-    void* client = createInterface("SteamClient020", nullptr);
-    LogLine("REAL STEAM direct bridge CreateInterface(SteamClient020)=%p\n", client);
-    if (!client) {
-        return false;
+    if (key == "triangle" || key == "y" || key == "facenorth" ||
+        key == "facebuttontop" || key == "north") {
+        source = DS_FACE_NORTH;
+        return true;
     }
-    auto** vtable = *reinterpret_cast<void***>(client);
-    if (!vtable || !vtable[0] || !vtable[2]) {
-        LogLine("REAL STEAM direct bridge: invalid ISteamClient vtable=%p\n",
-                static_cast<void*>(vtable));
-        return false;
+    if (key == "cross" || key == "a" || key == "facesouth" ||
+        key == "facebuttonbottom" || key == "south") {
+        source = DS_FACE_SOUTH;
+        return true;
     }
-    const auto createPipe = reinterpret_cast<SteamCreatePipeFn>(vtable[0]);
-    const auto connectGlobal = reinterpret_cast<SteamConnectGlobalUserFn>(vtable[2]);
-    const uint32_t pipe = createPipe(client);
-    LogLine("REAL STEAM direct bridge CreateSteamPipe=%u\n", pipe);
-    if (pipe == 0) {
-        return false;
+    if (key == "square" || key == "x" || key == "facewest" ||
+        key == "facebuttonleft" || key == "west") {
+        source = DS_FACE_WEST;
+        return true;
     }
-    const uint32_t user = connectGlobal(client, pipe);
-    LogLine("REAL STEAM direct bridge ConnectToGlobalUser=%u\n", user);
-    if (user == 0) {
-        if (vtable[1]) {
-            reinterpret_cast<SteamReleasePipeFn>(vtable[1])(client, pipe);
-        }
-        return false;
+    if (key == "circle" || key == "b" || key == "faceeast" ||
+        key == "facebuttonright" || key == "east") {
+        source = DS_FACE_EAST;
+        return true;
     }
-    void* input = nullptr;
-    if (vtable[38]) {
-        const auto getInput = reinterpret_cast<SteamGetInterfaceFn>(vtable[38]);
-        input = getInput(client, user, pipe, "SteamInput006");
-        LogLine("REAL STEAM direct bridge GetISteamInput(SteamInput006)=%p\n", input);
+    if (key == "l1" || key == "lb" || key == "leftshoulder" || key == "leftbumper") {
+        source = DS_LEFT_SHOULDER;
+        return true;
     }
-    if (!input && vtable[12]) {
-        const auto getGeneric = reinterpret_cast<SteamGetInterfaceFn>(vtable[12]);
-        input = getGeneric(client, user, pipe, "SteamInput006");
-        LogLine("REAL STEAM direct bridge GetISteamGenericInterface(SteamInput006)=%p\n", input);
+    if (key == "r1" || key == "rb" || key == "rightshoulder" || key == "rightbumper") {
+        source = DS_RIGHT_SHOULDER;
+        return true;
     }
+    if (key == "l3" || key == "leftstickpush" || key == "lstickpush" ||
+        key == "leftthumb" || key == "leftstickpress") {
+        source = DS_LEFT_STICK_PUSH;
+        return true;
+    }
+    if (key == "r3" || key == "rightstickpush" || key == "rstickpush" ||
+        key == "rightthumb" || key == "rightstickpress") {
+        source = DS_RIGHT_STICK_PUSH;
+        return true;
+    }
+    if (key == "create" || key == "back" || key == "view" || key == "share" ||
+        key == "select" || key == "specialleft") {
+        source = DS_CREATE;
+        return true;
+    }
+    if (key == "options" || key == "start" || key == "menu" ||
+        key == "specialright") {
+        source = DS_OPTIONS;
+        return true;
+    }
+    if (key == "touchpadclick" || key == "touchpadbutton" ||
+        key == "touchpadpress" || key == "ccenter") {
+        source = DS_TOUCHPAD_CLICK;
+        return true;
+    }
+    if (key == "ps" || key == "guide" || key == "home" || key == "pshome") {
+        source = DS_PS;
+        return true;
+    }
+    if (key == "mute" || key == "microphone" || key == "mic") {
+        source = DS_MUTE;
+        return true;
+    }
+    return false;
+}
+
+bool ParseAnalogSource(const std::string& key, AnalogSource& source) {
+    if (key == "none" || key == "off" || key == "disabled" || key == "unbound") {
+        source = AS_NONE;
+        return true;
+    }
+    if (key == "leftstick" || key == "ls" || key == "stickl" || key == "move") {
+        source = AS_LEFT_STICK;
+        return true;
+    }
+    if (key == "rightstick" || key == "rs" || key == "stickr" ||
+        key == "look" || key == "camera") {
+        source = AS_RIGHT_STICK;
+        return true;
+    }
+    if (key == "lefttrigger" || key == "lt" || key == "l2" ||
+        key == "triggerleft") {
+        source = AS_LEFT_TRIGGER;
+        return true;
+    }
+    if (key == "righttrigger" || key == "rt" || key == "r2" ||
+        key == "triggerright") {
+        source = AS_RIGHT_TRIGGER;
+        return true;
+    }
+    if (key == "touchpad" || key == "touch" || key == "touchsurface") {
+        source = AS_TOUCHPAD;
+        return true;
+    }
+    return false;
+}
+
+void InstallDefaultInputMappings(InputMappingConfig& config) {
+    config.dualSense.digital = {
+        {"lup", DS_DPAD_UP},
+        {"ldown", DS_DPAD_DOWN},
+        {"lleft", DS_DPAD_LEFT},
+        {"lright", DS_DPAD_RIGHT},
+        {"rup", DS_FACE_NORTH},
+        {"rdown", DS_FACE_SOUTH},
+        {"rleft", DS_FACE_WEST},
+        {"rright", DS_FACE_EAST},
+        {"cleft", DS_CREATE},
+        {"cright", DS_OPTIONS},
+        {"ccenter", DS_TOUCHPAD_CLICK},
+        {"lstickpush", DS_LEFT_STICK_PUSH},
+        {"rstickpush", DS_RIGHT_STICK_PUSH},
+        {"ltrigtop", DS_LEFT_SHOULDER},
+        {"rtrigtop", DS_RIGHT_SHOULDER},
+    };
+    config.dualSense.analog = {
+        {"axisl", AS_LEFT_STICK},
+        {"axisr", AS_RIGHT_STICK},
+        {"analogl", AS_LEFT_TRIGGER},
+        {"analogr", AS_RIGHT_TRIGGER},
+        {"touchpad", AS_TOUCHPAD},
+    };
+    config.xinput.digital = {
+        {"lup", DS_DPAD_UP},
+        {"ldown", DS_DPAD_DOWN},
+        {"lleft", DS_DPAD_LEFT},
+        {"lright", DS_DPAD_RIGHT},
+        {"rup", DS_FACE_NORTH},
+        {"rdown", DS_FACE_SOUTH},
+        {"rleft", DS_FACE_WEST},
+        {"rright", DS_FACE_EAST},
+        {"cleft", DS_CREATE},
+        {"cright", DS_OPTIONS},
+        {"ccenter", DS_TOUCHPAD_CLICK},
+        {"lstickpush", DS_LEFT_STICK_PUSH},
+        {"rstickpush", DS_RIGHT_STICK_PUSH},
+        {"ltrigtop", DS_LEFT_SHOULDER},
+        {"rtrigtop", DS_RIGHT_SHOULDER},
+    };
+    config.xinput.analog = {
+        {"axisl", AS_LEFT_STICK},
+        {"axisr", AS_RIGHT_STICK},
+        {"analogl", AS_LEFT_TRIGGER},
+        {"analogr", AS_RIGHT_TRIGGER},
+        {"touchpad", AS_TOUCHPAD},
+    };
+    const char* paddleDefaults[] = {"lstickpush", "rstickpush", "ltrigtop", "rtrigtop"};
+    for (size_t index = 0; index < std::size(paddleDefaults); ++index) {
+        config.dualSense.paddleActions[index] = paddleDefaults[index];
+        config.xinput.paddleActions[index] = paddleDefaults[index];
+    }
+}
+
+void TrimAscii(std::string& text) {
+    size_t start = 0;
+    while (start < text.size() &&
+           (text[start] == ' ' || text[start] == '\t' || text[start] == '\r')) {
+        ++start;
+    }
+    size_t end = text.size();
+    while (end > start &&
+           (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\r')) {
+        --end;
+    }
+    text = text.substr(start, end - start);
+}
+
+bool LoadInputMappingFile(const std::wstring& path, InputMappingConfig& config) {
+    std::ifstream input(std::filesystem::path(path), std::ios::binary);
     if (!input) {
-        if (vtable[4]) {
-            reinterpret_cast<SteamReleaseUserFn>(vtable[4])(client, pipe, user);
-        }
-        if (vtable[1]) {
-            reinterpret_cast<SteamReleasePipeFn>(vtable[1])(client, pipe);
-        }
         return false;
     }
-    g_realSteam.directClient = client;
-    g_realSteam.directPipe = pipe;
-    g_realSteam.directUser = user;
-    g_realSteam.directInput = input;
-    g_realSteam.directReady = true;
-    LogLine("REAL STEAM direct bridge ready input=%p pipe=%u user=%u\n", input, pipe, user);
+    std::string content((std::istreambuf_iterator<char>(input)),
+                        std::istreambuf_iterator<char>());
+    if (content.size() >= 3 && static_cast<unsigned char>(content[0]) == 0xEF &&
+        static_cast<unsigned char>(content[1]) == 0xBB &&
+        static_cast<unsigned char>(content[2]) == 0xBF) {
+        content.erase(0, 3);
+    }
+
+    enum SectionKind { SK_NONE, SK_DUALSENSE, SK_XINPUT };
+    SectionKind section = SK_NONE;
+    int applied = 0;
+    int ignored = 0;
+    int loggedIgnored = 0;
+    int lineNumber = 0;
+    auto noteIgnored = [&](const char* reason) {
+        ++ignored;
+        if (loggedIgnored < 8) {
+            ++loggedIgnored;
+            LogLine("STEAM INPUT mapping ignored line=%d reason=%s\n", lineNumber, reason);
+        }
+    };
+    size_t offset = 0;
+    while (offset <= content.size()) {
+        ++lineNumber;
+        size_t newline = content.find('\n', offset);
+        std::string line = content.substr(
+            offset, newline == std::string::npos ? std::string::npos : newline - offset);
+        offset = newline == std::string::npos ? content.size() + 1 : newline + 1;
+        const size_t comment = line.find_first_of("#;");
+        if (comment != std::string::npos) {
+            line.erase(comment);
+        }
+        TrimAscii(line);
+        if (line.empty()) {
+            continue;
+        }
+        if (line.front() == '[' && line.back() == ']') {
+            const std::string sectionName =
+                NormalizeInputActionName(line.substr(1, line.size() - 2).c_str());
+            if (sectionName == "dualsense" || sectionName == "ps5" || sectionName == "hid") {
+                section = SK_DUALSENSE;
+            } else if (sectionName == "xinput" || sectionName == "xbox" ||
+                       sectionName == "gamepad") {
+                section = SK_XINPUT;
+            } else {
+                section = SK_NONE;
+                noteIgnored("unknown_section");
+            }
+            continue;
+        }
+        const size_t equals = line.find('=');
+        if (equals == std::string::npos || section == SK_NONE) {
+            noteIgnored(section == SK_NONE ? "outside_section" : "missing_equals");
+            continue;
+        }
+        const std::string key =
+            CanonicalInputActionName(line.substr(0, equals).c_str());
+        const std::string value =
+            NormalizeInputActionName(line.substr(equals + 1).c_str());
+        if (key.empty() || value.empty()) {
+            noteIgnored("empty_key_or_value");
+            continue;
+        }
+        InputMappingProfile* profile =
+            section == SK_DUALSENSE ? &config.dualSense : &config.xinput;
+        if (key == "l4" || key == "r4" || key == "l5" || key == "r5") {
+            const std::string target = CanonicalInputActionName(value.c_str());
+            if (target != "none" && !IsDigitalActionKey(target)) {
+                noteIgnored("invalid_paddle_target");
+                continue;
+            }
+            const int index = (key[1] == '5' ? 2 : 0) + (key[0] == 'r' ? 1 : 0);
+            profile->paddleActions[index] = target == "none" ? "" : target;
+        } else if (IsAnalogActionKey(key)) {
+            AnalogSource source = AS_NONE;
+            if (!ParseAnalogSource(value, source)) {
+                noteIgnored("unknown_analog_source");
+                continue;
+            }
+            profile->analog[key] = source;
+        } else if (IsDigitalActionKey(key)) {
+            DigitalSource source = DS_NONE;
+            if (!ParseDigitalSource(value, source)) {
+                noteIgnored("unknown_digital_source");
+                continue;
+            }
+            profile->digital[key] = source;
+        } else {
+            noteIgnored("unknown_action");
+            continue;
+        }
+        ++applied;
+    }
+    LogLine("STEAM INPUT mapping source=file applied=%d ignored=%d\n", applied, ignored);
     return true;
 }
 
-bool EnsureRealSteamInitializedLocked(bool allowRetry) {
-    if (g_nativeInputOnly) {
+void EnsureInputMappingLoaded() {
+    std::call_once(g_inputMappingOnce, []() {
+        InstallDefaultInputMappings(g_inputMapping);
+        EnsureInstallDir();
+        std::wstring defaultPath;
+        if (!g_installDirW.empty()) {
+            defaultPath = g_installDirW + L"\\mhws_offline\\input_mapping.ini";
+        }
+        const std::wstring overridePath = ReadWideEnv(L"MHWS_INPUT_MAPPING");
+        bool loaded = false;
+        if (!overridePath.empty()) {
+            loaded = LoadInputMappingFile(overridePath, g_inputMapping);
+            if (!loaded) {
+                LogLine("STEAM INPUT mapping source=builtin config=env_missing\n");
+            }
+        }
+        if (!loaded && !defaultPath.empty() &&
+            _wcsicmp(overridePath.c_str(), defaultPath.c_str()) != 0) {
+            loaded = LoadInputMappingFile(defaultPath, g_inputMapping);
+        }
+        if (loaded) {
+            g_inputMapping.loadedFromFile = true;
+        } else {
+            g_inputMapping.loadedFromFile = false;
+            LogLine("STEAM INPUT mapping source=builtin config=missing\n");
+        }
+    });
+}
+
+InputActionBinding ResolveInputActionBinding(const std::string& key) {
+    InputActionBinding binding;
+    binding.hidPaddles = g_inputMapping.dualSense.PaddleMask(key);
+    binding.xinputPaddles = g_inputMapping.xinput.PaddleMask(key);
+    auto dualDigital = g_inputMapping.dualSense.digital.find(key);
+    if (dualDigital != g_inputMapping.dualSense.digital.end()) {
+        binding.hidDigital = dualDigital->second;
+    }
+    auto xinputDigital = g_inputMapping.xinput.digital.find(key);
+    if (xinputDigital != g_inputMapping.xinput.digital.end()) {
+        binding.xinputDigital = xinputDigital->second;
+    }
+    auto dualAnalog = g_inputMapping.dualSense.analog.find(key);
+    if (dualAnalog != g_inputMapping.dualSense.analog.end()) {
+        binding.hidAnalog = dualAnalog->second;
+    }
+    auto xinputAnalog = g_inputMapping.xinput.analog.find(key);
+    if (xinputAnalog != g_inputMapping.xinput.analog.end()) {
+        binding.xinputAnalog = xinputAnalog->second;
+    }
+    return binding;
+}
+
+uint64_t GetOrCreateInputActionHandle(const char* raw, bool analog) {
+    const std::string key = CanonicalInputActionName(raw);
+    if (key.empty()) {
+        return 0;
+    }
+    EnsureInputMappingLoaded();
+    const InputActionBinding binding = ResolveInputActionBinding(key);
+    std::lock_guard<std::mutex> lock(g_inputActionMutex);
+    auto& entries = analog ? g_analogInputActions : g_digitalInputActions;
+    auto& bindings = analog ? g_analogActionBindings : g_digitalActionBindings;
+    auto found = entries.find(key);
+    if (found != entries.end()) {
+        return found->second.handle;
+    }
+    InputActionEntry entry{};
+    entry.name = key;
+    entry.binding = binding;
+    entry.handle = analog ? g_nextAnalogActionHandle++ : g_nextDigitalActionHandle++;
+    entries.emplace(key, entry);
+    bindings[entry.handle] = binding;
+    if (g_inputHandleLogs < 64) {
+        ++g_inputHandleLogs;
+        std::string rawLabel(raw ? raw : "");
+        for (char& ch : rawLabel) {
+            if (static_cast<unsigned char>(ch) < 0x20 || static_cast<unsigned char>(ch) > 0x7e) {
+                ch = '?';
+            }
+        }
+        if (rawLabel.size() > 96) {
+            rawLabel.resize(96);
+        }
+        if (analog) {
+            LogLine("STEAM INPUT analog_handle name='%s' key='%s' handle=%llx hid=%s xinput=%s\n",
+                    rawLabel.c_str(), key.c_str(),
+                    static_cast<unsigned long long>(entry.handle),
+                    AnalogSourceName(binding.hidAnalog),
+                    AnalogSourceName(binding.xinputAnalog));
+        } else {
+            LogLine("STEAM INPUT digital_handle name='%s' key='%s' handle=%llx hid=%s xinput=%s\n",
+                    rawLabel.c_str(), key.c_str(),
+                    static_cast<unsigned long long>(entry.handle),
+                    DigitalSourceName(binding.hidDigital),
+                    DigitalSourceName(binding.xinputDigital));
+        }
+    }
+    return entry.handle;
+}
+
+bool LookupInputActionBinding(uint64_t handle, bool analog, InputActionBinding& binding) {
+    if (handle == 0) {
         return false;
     }
-    if (g_realSteam.ready) {
+    std::lock_guard<std::mutex> lock(g_inputActionMutex);
+    const auto& bindings = analog ? g_analogActionBindings : g_digitalActionBindings;
+    auto found = bindings.find(handle);
+    if (found == bindings.end()) {
+        return false;
+    }
+    binding = found->second;
+    return true;
+}
+
+float NormalizeSignedAxis(uint8_t raw) {
+    float value = (static_cast<float>(raw) - 128.0f) / 127.0f;
+    if (value > 1.0f) {
+        value = 1.0f;
+    } else if (value < -1.0f) {
+        value = -1.0f;
+    }
+    if (value > -0.04f && value < 0.04f) {
+        value = 0.0f;
+    }
+    return value;
+}
+
+float NormalizeUpAxis(uint8_t raw) {
+    return NormalizeSignedAxis(static_cast<uint8_t>(255u - raw));
+}
+
+bool DigitalActionPressed(DigitalSource source) {
+    if (!g_frameInput.connected || source == DS_NONE) {
+        return false;
+    }
+    switch (source) {
+        case DS_DPAD_UP:
+            return g_frameInput.up;
+        case DS_DPAD_DOWN:
+            return g_frameInput.down;
+        case DS_DPAD_LEFT:
+            return g_frameInput.left;
+        case DS_DPAD_RIGHT:
+            return g_frameInput.right;
+        case DS_FACE_NORTH:
+            return g_frameInput.triangle;
+        case DS_FACE_SOUTH:
+            return g_frameInput.cross;
+        case DS_FACE_WEST:
+            return g_frameInput.square;
+        case DS_FACE_EAST:
+            return g_frameInput.circle;
+        case DS_CREATE:
+            return g_frameInput.create;
+        case DS_OPTIONS:
+            return g_frameInput.options;
+        case DS_TOUCHPAD_CLICK:
+            return g_frameInput.touchpad;
+        case DS_LEFT_STICK_PUSH:
+            return g_frameInput.l3;
+        case DS_RIGHT_STICK_PUSH:
+            return g_frameInput.r3;
+        case DS_LEFT_SHOULDER:
+            return g_frameInput.l1;
+        case DS_RIGHT_SHOULDER:
+            return g_frameInput.r1;
+        case DS_PS:
+            return g_frameInput.ps;
+        case DS_MUTE:
+            return g_frameInput.mute;
+        default:
+            return false;
+    }
+}
+
+#include "sdl_gamepads.h"
+
+SdlGamepads g_sdlGamepads;
+
+void EnsureXInputLoaded() {
+    if (g_xinputGetState || g_xinputLoadAttempted) {
+        return;
+    }
+    g_xinputLoadAttempted = true;
+    const wchar_t* candidates[] = {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll"};
+    for (const wchar_t* candidate : candidates) {
+        HMODULE module = LoadLibraryExW(candidate, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!module) {
+            module = LoadLibraryW(candidate);
+        }
+        if (!module) {
+            continue;
+        }
+        g_xinputGetState =
+            reinterpret_cast<XInputGetStateFn>(GetProcAddress(module, "XInputGetState"));
+        if (g_xinputGetState) {
+            break;
+        }
+    }
+}
+
+double ClampSignedAxis(SHORT value) {
+    return static_cast<double>(value) / 32767.0;
+}
+
+uint8_t AxisToRaw(double value) {
+    if (value > 1.0) {
+        value = 1.0;
+    } else if (value < -1.0) {
+        value = -1.0;
+    }
+    const double raw = 128.0 + value * 127.0;
+    if (raw <= 0.0) {
+        return 0;
+    }
+    if (raw >= 255.0) {
+        return 255;
+    }
+    return static_cast<uint8_t>(raw);
+}
+
+uint8_t UpAxisToRaw(double value) {
+    if (value > 1.0) {
+        value = 1.0;
+    } else if (value < -1.0) {
+        value = -1.0;
+    }
+    const double raw = 128.0 - value * 127.0;
+    if (raw <= 0.0) {
+        return 0;
+    }
+    if (raw >= 255.0) {
+        return 255;
+    }
+    return static_cast<uint8_t>(raw);
+}
+
+bool PollXInput(OfflineInputState& state) {
+    EnsureXInputLoaded();
+    if (!g_xinputGetState) {
+        return false;
+    }
+    for (DWORD slot = 0; slot < 4; ++slot) {
+        XInputState xinput{};
+        if (g_xinputGetState(slot, &xinput) != ERROR_SUCCESS) {
+            continue;
+        }
+        const XInputGamepad& gamepad = xinput.gamepad;
+        OfflineInputState parsed{};
+        parsed.connected = true;
+        parsed.dualSense = false;
+        parsed.leftX = AxisToRaw(ClampSignedAxis(gamepad.thumbLX));
+        parsed.leftY = UpAxisToRaw(ClampSignedAxis(gamepad.thumbLY));
+        parsed.rightX = AxisToRaw(ClampSignedAxis(gamepad.thumbRX));
+        parsed.rightY = UpAxisToRaw(ClampSignedAxis(gamepad.thumbRY));
+        parsed.leftTrigger = gamepad.leftTrigger;
+        parsed.rightTrigger = gamepad.rightTrigger;
+        parsed.up = (gamepad.buttons & 0x0001) != 0;
+        parsed.down = (gamepad.buttons & 0x0002) != 0;
+        parsed.left = (gamepad.buttons & 0x0004) != 0;
+        parsed.right = (gamepad.buttons & 0x0008) != 0;
+        parsed.cross = (gamepad.buttons & 0x1000) != 0;
+        parsed.circle = (gamepad.buttons & 0x2000) != 0;
+        parsed.square = (gamepad.buttons & 0x4000) != 0;
+        parsed.triangle = (gamepad.buttons & 0x8000) != 0;
+        parsed.options = (gamepad.buttons & 0x0010) != 0;
+        parsed.create = (gamepad.buttons & 0x0020) != 0;
+        parsed.l3 = (gamepad.buttons & 0x0040) != 0;
+        parsed.r3 = (gamepad.buttons & 0x0080) != 0;
+        parsed.l1 = (gamepad.buttons & 0x0100) != 0;
+        parsed.r1 = (gamepad.buttons & 0x0200) != 0;
+        state = parsed;
         return true;
     }
+    return false;
+}
+
+void LogBackendTransition() {
+    const int key = !g_frameInput.connected ? 0 : g_frameInput.dualSense ? 2 :
+                    g_frameInput.sdlPaddlePad ? 3 : 1;
+    if (key == g_lastBackendLogKey) {
+        return;
+    }
+    g_lastBackendLogKey = key;
+    if (key == 2) {
+        LogLine("STEAM INPUT backend=sdl3 connected=1 controller=DualSense\n");
+    } else if (key == 3) {
+        LogLine("STEAM INPUT backend=sdl3 connected=1 controller=XboxLayout paddles=1\n");
+    } else if (key == 1) {
+        LogLine("STEAM INPUT backend=xinput connected=1 controller=Xbox\n");
+    } else {
+        LogLine("STEAM INPUT backend=none connected=0\n");
+    }
+}
+
+void ResetMotionQuaternion() {
+    g_motionQuaternion[0] = 0.0f;
+    g_motionQuaternion[1] = 0.0f;
+    g_motionQuaternion[2] = 0.0f;
+    g_motionQuaternion[3] = 1.0f;
+}
+
+void UpdateMotionQuaternion(double deltaSeconds) {
+    if (!g_frameInput.connected || !g_frameInput.dualSense || deltaSeconds <= 0.0) {
+        return;
+    }
+    const double gyroToRadians =
+        (2000.0 / 32767.0) * (static_cast<double>(kInputPi) / 180.0);
+    const double gx = g_frameInput.gyroX * gyroToRadians;
+    const double gy = g_frameInput.gyroY * gyroToRadians;
+    const double gz = g_frameInput.gyroZ * gyroToRadians;
+    const double x = g_motionQuaternion[0];
+    const double y = g_motionQuaternion[1];
+    const double z = g_motionQuaternion[2];
+    const double w = g_motionQuaternion[3];
+    const double halfDelta = 0.5 * deltaSeconds;
+    double nx = x + halfDelta * (w * gx + y * gz - z * gy);
+    double ny = y + halfDelta * (w * gy + z * gx - x * gz);
+    double nz = z + halfDelta * (w * gz + x * gy - y * gx);
+    double nw = w + halfDelta * (-x * gx - y * gy - z * gz);
+    const double magnitude = std::sqrt(nx * nx + ny * ny + nz * nz + nw * nw);
+    if (magnitude > 1e-9) {
+        nx /= magnitude;
+        ny /= magnitude;
+        nz /= magnitude;
+        nw /= magnitude;
+        g_motionQuaternion[0] = static_cast<float>(nx);
+        g_motionQuaternion[1] = static_cast<float>(ny);
+        g_motionQuaternion[2] = static_cast<float>(nz);
+        g_motionQuaternion[3] = static_cast<float>(nw);
+    }
+}
+
+void UpdateSteamInputFrame() {
+    const int previousBackend = g_lastBackendLogKey;
+    if (!g_sdlGamepads.Poll(g_frameInput) && !PollXInput(g_frameInput)) {
+        g_frameInput = OfflineInputState{};
+    }
+    const bool activeDualSense = g_frameInput.connected && g_frameInput.dualSense;
+    if (!activeDualSense || previousBackend != 2) {
+        ResetMotionQuaternion();
+    }
     const ULONGLONG now = GetTickCount64();
-    if (g_realSteam.tried) {
-        if (!allowRetry || now - g_realSteam.lastAttemptTick < 500) {
-            return false;
-        }
-    }
-    g_realSteam.tried = true;
-    g_realSteam.lastAttemptTick = now;
-    ++g_realSteam.attempts;
-    ProbeRealSteamLocked();
-    if (!g_realSteam.init || !g_realSteam.steamInputV006) {
-        if (g_realSteam.attempts <= 24) {
-            LogLine("REAL STEAM required exports missing; SteamInput uses offline stub\n");
-        }
-        return false;
-    }
-    const bool ok = g_realSteam.init();
-    g_realSteam.ready = ok;
-    if (ok || g_realSteam.attempts <= 24) {
-        LogLine("REAL STEAM SteamAPI_Init attempt=%d -> %d\n", g_realSteam.attempts,
-                ok ? 1 : 0);
-    }
-    if (!ok && g_realSteam.attempts <= 24) {
-        LogLine("REAL STEAM init failed attempt=%d steamclient=%p\n", g_realSteam.attempts,
-                static_cast<void*>(FindSteamClientModuleLocked()));
-    }
-    return ok;
+    const double deltaSeconds =
+        g_lastRunFrameTick == 0
+            ? 0.0
+            : (std::min)(0.1, static_cast<double>(now - g_lastRunFrameTick) / 1000.0);
+    g_lastRunFrameTick = now;
+    UpdateMotionQuaternion(deltaSeconds);
+    LogBackendTransition();
 }
 
-bool EnsureRealSteamInitialized(bool allowRetry = true) {
-    std::lock_guard<std::mutex> lock(g_realSteamMutex);
-    return EnsureRealSteamInitializedLocked(allowRetry);
-}
-
-void MaybeRetryRealSteamScheduled() {
-    if (g_nativeInputOnly) {
-        return;
-    }
-    static const ULONGLONG kRetryMs[] = {
-        3000, 8000, 15000, 25000, 35000, 42000, 50000, 65000, 90000, 120000,
-    };
-    std::lock_guard<std::mutex> lock(g_realSteamMutex);
-    if (g_realSteam.ready) {
-        return;
-    }
-    const size_t count = sizeof(kRetryMs) / sizeof(kRetryMs[0]);
-    if (g_realSteamNextRetry >= count) {
-        return;
-    }
-    const ULONGLONG elapsed = g_startTick ? (GetTickCount64() - g_startTick) : 0;
-    while (g_realSteamNextRetry < count && elapsed >= kRetryMs[g_realSteamNextRetry]) {
-        const size_t index = g_realSteamNextRetry++;
-        const bool ok = EnsureRealSteamInitializedLocked(true);
-        LogLine("REAL STEAM scheduled retry index=%zu elapsed=%llums -> %d\n", index, elapsed,
-                ok ? 1 : 0);
+void EnsureSteamInputFrameFresh() {
+    const ULONGLONG now = GetTickCount64();
+    if (g_lastRunFrameTick == 0 || now - g_lastRunFrameTick >= 16) {
+        UpdateSteamInputFrame();
     }
 }
 
-void* GetRealSteamInput006() {
-    std::lock_guard<std::mutex> lock(g_realSteamMutex);
-    if (g_realSteam.ready && g_realSteam.steamInputV006) {
-        return g_realSteam.steamInputV006();
-    }
-    if (g_realSteam.directReady && g_realSteam.directInput) {
-        return g_realSteam.directInput;
-    }
-    return nullptr;
+bool __fastcall FakeSteamInput_Init(void*) {
+    NoteInputMethodOnce(0, "Init");
+    std::lock_guard<std::mutex> lock(g_frameInputMutex);
+    UpdateSteamInputFrame();
+    return true;
 }
 
-void* AcquireRealSteamInput006() {
-    if (g_nativeInputOnly) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(g_realSteamMutex);
-    if (!g_realSteam.ready) {
-        EnsureRealSteamInitializedLocked(true);
-    }
-    if (g_realSteam.ready && g_realSteam.steamInputV006) {
-        return g_realSteam.steamInputV006();
-    }
-    if (!g_realSteam.directReady) {
-        TryDirectSteamInputLocked(false);
-    }
-    if (g_realSteam.directReady && g_realSteam.directInput) {
-        return g_realSteam.directInput;
-    }
-    return nullptr;
+bool __fastcall FakeSteamInput_Shutdown(void*) {
+    NoteInputMethodOnce(1, "Shutdown");
+    std::lock_guard<std::mutex> lock(g_frameInputMutex);
+    g_sdlGamepads.Shutdown();
+    g_frameInput = OfflineInputState{};
+    ResetMotionQuaternion();
+    g_lastBackendLogKey = -1;
+    g_lastRunFrameTick = 0;
+    return true;
 }
 
-void CallRealSteamRunCallbacks() {
-    if (g_nativeInputOnly) {
-        return;
-    }
-    RealSteamVoidFn callback = nullptr;
-    bool realReady = false;
-    void* directInput = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_realSteamMutex);
-        realReady = g_realSteam.ready;
-        callback = realReady ? g_realSteam.runCallbacks : nullptr;
-        directInput = g_realSteam.directReady ? g_realSteam.directInput : nullptr;
-    }
-    if (realReady && callback) {
-        callback();
-        return;
-    }
-    if (directInput) {
-        void** vtable = *reinterpret_cast<void***>(directInput);
-        if (vtable && vtable[2]) {
-            reinterpret_cast<SteamInputRunFrameFn>(vtable[2])(directInput);
-        }
-    }
+bool __fastcall FakeSteamInput_SetInputActionManifestFilePath(void*, const char*) {
+    NoteInputMethodOnce(2, "SetInputActionManifestFilePath");
+    return true;
 }
 
-void ShutdownRealSteam() {
-    if (g_nativeInputOnly) {
+void __fastcall FakeSteamInput_RunFrame(void*, bool) {
+    std::lock_guard<std::mutex> lock(g_frameInputMutex);
+    UpdateSteamInputFrame();
+}
+
+bool __fastcall FakeSteamInput_BWaitForData(void*, bool, uint32_t) {
+    return true;
+}
+
+bool __fastcall FakeSteamInput_BNewDataAvailable(void*) {
+    std::lock_guard<std::mutex> lock(g_frameInputMutex);
+    EnsureSteamInputFrameFresh();
+    return g_frameInput.connected;
+}
+
+int __fastcall FakeSteamInput_GetConnectedControllers(void*, uint64_t* handlesOut) {
+    std::lock_guard<std::mutex> lock(g_frameInputMutex);
+    EnsureSteamInputFrameFresh();
+    if (!g_frameInput.connected) {
+        return 0;
+    }
+    if (handlesOut) {
+        handlesOut[0] = 1;
+    }
+    return 1;
+}
+
+void __fastcall FakeSteamInput_EnableDeviceCallbacks(void*) {}
+
+void __fastcall FakeSteamInput_EnableActionEventCallbacks(void*, void*) {}
+
+uint64_t __fastcall FakeSteamInput_GetActionSetHandle(void*, const char* name) {
+    return (name && *name) ? 1 : 0;
+}
+
+void __fastcall FakeSteamInput_ActivateActionSet(void*, uint64_t, uint64_t) {}
+
+uint64_t __fastcall FakeSteamInput_GetCurrentActionSet(void*, uint64_t) {
+    return 1;
+}
+
+void __fastcall FakeSteamInput_ActivateActionSetLayer(void*, uint64_t, uint64_t) {}
+
+void __fastcall FakeSteamInput_DeactivateActionSetLayer(void*, uint64_t, uint64_t) {}
+
+void __fastcall FakeSteamInput_DeactivateAllActionSetLayers(void*, uint64_t) {}
+
+int __fastcall FakeSteamInput_GetActiveActionSetLayers(void*, uint64_t, uint64_t*) {
+    return 0;
+}
+
+uint64_t __fastcall FakeSteamInput_GetDigitalActionHandle(void*, const char* actionName) {
+    return GetOrCreateInputActionHandle(actionName, false);
+}
+
+void* __fastcall FakeSteamInput_GetDigitalActionData(
+    void*, InputDigitalActionData* output, uint64_t, uint64_t actionHandle) {
+    NoteInputMethodOnce(3, "GetDigitalActionData");
+    std::lock_guard<std::mutex> lock(g_frameInputMutex);
+    EnsureSteamInputFrameFresh();
+    InputDigitalActionData result{};
+    InputActionBinding binding{};
+    if (!LookupInputActionBinding(actionHandle, false, binding) ||
+        !g_frameInput.connected) {
+        if (output) {
+            *output = result;
+        }
+        return output;
+    }
+    const DigitalSource source =
+        g_frameInput.dualSense ? binding.hidDigital : binding.xinputDigital;
+    const uint8_t paddles = g_frameInput.dualSense ? binding.hidPaddles : binding.xinputPaddles;
+    if (source == DS_NONE && !paddles) {
+        if (output) {
+            *output = result;
+        }
+        return output;
+    }
+    result.state = DigitalActionPressed(source) || (g_frameInput.paddles & paddles);
+    result.active = 1;
+    if (output) {
+        *output = result;
+    }
+    return output;
+}
+
+int __fastcall FakeSteamInput_GetDigitalActionOrigins(void*, uint64_t, uint64_t, uint64_t,
+                                                      int*) {
+    return 0;
+}
+
+const char* __fastcall FakeSteamInput_GetStringForDigitalActionName(void*, uint64_t) {
+    return "";
+}
+
+uint64_t __fastcall FakeSteamInput_GetAnalogActionHandle(void*, const char* actionName) {
+    return GetOrCreateInputActionHandle(actionName, true);
+}
+
+void* __fastcall FakeSteamInput_GetAnalogActionData(
+    void*, InputAnalogActionData* output, uint64_t, uint64_t actionHandle) {
+    NoteInputMethodOnce(4, "GetAnalogActionData");
+    std::lock_guard<std::mutex> lock(g_frameInputMutex);
+    EnsureSteamInputFrameFresh();
+    InputAnalogActionData result{};
+    InputActionBinding binding{};
+    if (!LookupInputActionBinding(actionHandle, true, binding) ||
+        !g_frameInput.connected) {
+        if (output) {
+            *output = result;
+        }
+        return output;
+    }
+    const AnalogSource source =
+        g_frameInput.dualSense ? binding.hidAnalog : binding.xinputAnalog;
+    if (source == AS_NONE) {
+        if (output) {
+            *output = result;
+        }
+        return output;
+    }
+    switch (source) {
+        case AS_LEFT_STICK:
+            result.mode = 6;  // k_EInputSourceMode_JoystickMove
+            result.x = NormalizeSignedAxis(g_frameInput.leftX);
+            result.y = NormalizeUpAxis(g_frameInput.leftY);
+            result.active = 1;
+            break;
+        case AS_RIGHT_STICK:
+            result.mode = 6;
+            result.x = NormalizeSignedAxis(g_frameInput.rightX);
+            result.y = NormalizeUpAxis(g_frameInput.rightY);
+            result.active = 1;
+            break;
+        case AS_TOUCHPAD:
+            result.mode = 6;
+            result.x = g_frameInput.touchActive ? g_frameInput.touchX : 0.0f;
+            result.y = g_frameInput.touchActive ? g_frameInput.touchY : 0.0f;
+            result.active = g_frameInput.touchActive ? 1 : 0;
+            break;
+        case AS_LEFT_TRIGGER:
+            result.mode = 10;  // k_EInputSourceMode_Trigger
+            result.x = static_cast<float>(g_frameInput.leftTrigger) / 255.0f;
+            result.active = 1;
+            break;
+        case AS_RIGHT_TRIGGER:
+            result.mode = 10;  // k_EInputSourceMode_Trigger
+            result.x = static_cast<float>(g_frameInput.rightTrigger) / 255.0f;
+            result.active = 1;
+            break;
+        default:
+            break;
+    }
+    if (output) {
+        *output = result;
+    }
+    return output;
+}
+
+int __fastcall FakeSteamInput_GetAnalogActionOrigins(void*, uint64_t, uint64_t, uint64_t,
+                                                     int*) {
+    return 0;
+}
+
+const char* __fastcall FakeSteamInput_GetStringForAnalogActionName(void*, uint64_t) {
+    return "";
+}
+
+void __fastcall FakeSteamInput_StopAnalogActionMomentum(void*, uint64_t, uint64_t) {}
+
+void* __fastcall FakeSteamInput_GetMotionData(void*, InputMotionData* output, uint64_t) {
+    NoteInputMethodOnce(5, "GetMotionData");
+    std::lock_guard<std::mutex> lock(g_frameInputMutex);
+    EnsureSteamInputFrameFresh();
+    InputMotionData result{};
+    if (g_frameInput.connected && g_frameInput.dualSense) {
+        result.quatX = g_motionQuaternion[0];
+        result.quatY = g_motionQuaternion[1];
+        result.quatZ = g_motionQuaternion[2];
+        result.quatW = g_motionQuaternion[3];
+        result.accelX = g_frameInput.accelX;
+        result.accelY = g_frameInput.accelY;
+        result.accelZ = g_frameInput.accelZ;
+        result.gyroX = g_frameInput.gyroX;
+        result.gyroY = g_frameInput.gyroY;
+        result.gyroZ = g_frameInput.gyroZ;
+    } else {
+        result.quatW = 1.0f;
+    }
+    if (output) {
+        *output = result;
+    }
+    return output;
+}
+
+void __fastcall FakeSteamInput_TriggerVibration(void*, uint64_t, uint16_t, uint16_t) {}
+
+void __fastcall FakeSteamInput_TriggerVibrationExtended(void*, uint64_t, uint16_t, uint16_t,
+                                                        uint16_t, uint16_t) {}
+
+void __fastcall FakeSteamInput_TriggerSimpleHapticEvent(void*, uint64_t, int, uint8_t, char,
+                                                        uint8_t, char) {}
+
+void __fastcall FakeSteamInput_SetLEDColor(void*, uint64_t, uint8_t, uint8_t, uint8_t,
+                                           uint32_t) {}
+
+void __fastcall FakeSteamInput_LegacyTriggerHapticPulse(void*, uint64_t, int, uint16_t) {}
+
+void __fastcall FakeSteamInput_LegacyTriggerRepeatedHapticPulse(void*, uint64_t, int,
+                                                                uint16_t, uint16_t, uint16_t,
+                                                                uint32_t) {}
+
+bool __fastcall FakeSteamInput_ShowBindingPanel(void*, uint64_t) {
+    return false;
+}
+
+int __fastcall FakeSteamInput_GetInputTypeForHandle(void*, uint64_t handle) {
+    NoteInputMethodOnce(6, "GetInputTypeForHandle");
+    std::lock_guard<std::mutex> lock(g_frameInputMutex);
+    EnsureSteamInputFrameFresh();
+    if (handle != 1 || !g_frameInput.connected) {
+        return 0;
+    }
+    return g_frameInput.dualSense ? 13 : 3;  // PS5Controller / XBoxOneController
+}
+
+uint64_t __fastcall FakeSteamInput_GetControllerForGamepadIndex(void*, int index) {
+    std::lock_guard<std::mutex> lock(g_frameInputMutex);
+    EnsureSteamInputFrameFresh();
+    return index == 0 && g_frameInput.connected ? 1 : 0;
+}
+
+int __fastcall FakeSteamInput_GetGamepadIndexForController(void*, uint64_t handle) {
+    std::lock_guard<std::mutex> lock(g_frameInputMutex);
+    EnsureSteamInputFrameFresh();
+    return handle == 1 && g_frameInput.connected ? 0 : -1;
+}
+
+const char* __fastcall FakeSteamInput_GetStringForXboxOrigin(void*, int) {
+    return "";
+}
+
+int __fastcall FakeSteamInput_GetActionOriginFromXboxOrigin(void*, uint64_t, int) {
+    return 0;
+}
+
+int __fastcall FakeSteamInput_TranslateActionOrigin(void*, int, int) {
+    return 0;
+}
+
+bool __fastcall FakeSteamInput_GetDeviceBindingRevision(void*, uint64_t, int* major,
+                                                        int* minor) {
+    std::lock_guard<std::mutex> lock(g_frameInputMutex);
+    EnsureSteamInputFrameFresh();
+    if (major) {
+        *major = 0;
+    }
+    if (minor) {
+        *minor = 0;
+    }
+    return g_frameInput.connected;
+}
+
+uint32_t __fastcall FakeSteamInput_GetRemotePlaySessionID(void*, uint64_t) {
+    return 0;
+}
+
+uint16_t __fastcall FakeSteamInput_GetSessionInputConfigurationSettings(void*) {
+    std::lock_guard<std::mutex> lock(g_frameInputMutex);
+    EnsureSteamInputFrameFresh();
+    if (!g_frameInput.connected) {
+        return 0;
+    }
+    return g_frameInput.dualSense ? 0x0001 : 0x0002;
+}
+
+void __fastcall FakeSteamInput_SetDualSenseTriggerEffect(void*, uint64_t, const void*) {}
+
+void InstallSteamInputVTable(void** vtable) {
+    if (!vtable) {
         return;
     }
-    RealSteamVoidFn shutdown = nullptr;
-    bool realReady = false;
-    void* directClient = nullptr;
-    uint32_t directPipe = 0;
-    uint32_t directUser = 0;
-    {
-        std::lock_guard<std::mutex> lock(g_realSteamMutex);
-        realReady = g_realSteam.ready;
-        if (realReady) {
-            shutdown = g_realSteam.shutdown;
-            g_realSteam.ready = false;
-        }
-        if (g_realSteam.directReady) {
-            directClient = g_realSteam.directClient;
-            directPipe = g_realSteam.directPipe;
-            directUser = g_realSteam.directUser;
-            g_realSteam.directReady = false;
-        }
-    }
-    if (realReady && shutdown) {
-        shutdown();
-    }
-    if (directClient && directPipe) {
-        auto** vtable = *reinterpret_cast<void***>(directClient);
-        if (vtable) {
-            if (directUser && vtable[4]) {
-                reinterpret_cast<SteamReleaseUserFn>(vtable[4])(directClient, directPipe,
-                                                               directUser);
-            }
-            if (vtable[1]) {
-                reinterpret_cast<SteamReleasePipeFn>(vtable[1])(directClient, directPipe);
-            }
-        }
-    }
-    LogLine("REAL STEAM Shutdown complete\n");
+    vtable[0] = reinterpret_cast<void*>(&FakeSteamInput_Init);
+    vtable[1] = reinterpret_cast<void*>(&FakeSteamInput_Shutdown);
+    vtable[2] = reinterpret_cast<void*>(&FakeSteamInput_SetInputActionManifestFilePath);
+    vtable[3] = reinterpret_cast<void*>(&FakeSteamInput_RunFrame);
+    vtable[4] = reinterpret_cast<void*>(&FakeSteamInput_BWaitForData);
+    vtable[5] = reinterpret_cast<void*>(&FakeSteamInput_BNewDataAvailable);
+    vtable[6] = reinterpret_cast<void*>(&FakeSteamInput_GetConnectedControllers);
+    vtable[7] = reinterpret_cast<void*>(&FakeSteamInput_EnableDeviceCallbacks);
+    vtable[8] = reinterpret_cast<void*>(&FakeSteamInput_EnableActionEventCallbacks);
+    vtable[9] = reinterpret_cast<void*>(&FakeSteamInput_GetActionSetHandle);
+    vtable[10] = reinterpret_cast<void*>(&FakeSteamInput_ActivateActionSet);
+    vtable[11] = reinterpret_cast<void*>(&FakeSteamInput_GetCurrentActionSet);
+    vtable[12] = reinterpret_cast<void*>(&FakeSteamInput_ActivateActionSetLayer);
+    vtable[13] = reinterpret_cast<void*>(&FakeSteamInput_DeactivateActionSetLayer);
+    vtable[14] = reinterpret_cast<void*>(&FakeSteamInput_DeactivateAllActionSetLayers);
+    vtable[15] = reinterpret_cast<void*>(&FakeSteamInput_GetActiveActionSetLayers);
+    vtable[16] = reinterpret_cast<void*>(&FakeSteamInput_GetDigitalActionHandle);
+    vtable[17] = reinterpret_cast<void*>(&FakeSteamInput_GetDigitalActionData);
+    vtable[18] = reinterpret_cast<void*>(&FakeSteamInput_GetDigitalActionOrigins);
+    vtable[19] = reinterpret_cast<void*>(&FakeSteamInput_GetStringForDigitalActionName);
+    vtable[20] = reinterpret_cast<void*>(&FakeSteamInput_GetAnalogActionHandle);
+    vtable[21] = reinterpret_cast<void*>(&FakeSteamInput_GetAnalogActionData);
+    vtable[22] = reinterpret_cast<void*>(&FakeSteamInput_GetAnalogActionOrigins);
+    vtable[27] = reinterpret_cast<void*>(&FakeSteamInput_GetStringForAnalogActionName);
+    vtable[28] = reinterpret_cast<void*>(&FakeSteamInput_StopAnalogActionMomentum);
+    vtable[29] = reinterpret_cast<void*>(&FakeSteamInput_GetMotionData);
+    vtable[30] = reinterpret_cast<void*>(&FakeSteamInput_TriggerVibration);
+    vtable[31] = reinterpret_cast<void*>(&FakeSteamInput_TriggerVibrationExtended);
+    vtable[32] = reinterpret_cast<void*>(&FakeSteamInput_TriggerSimpleHapticEvent);
+    vtable[33] = reinterpret_cast<void*>(&FakeSteamInput_SetLEDColor);
+    vtable[34] = reinterpret_cast<void*>(&FakeSteamInput_LegacyTriggerHapticPulse);
+    vtable[35] = reinterpret_cast<void*>(&FakeSteamInput_LegacyTriggerRepeatedHapticPulse);
+    vtable[36] = reinterpret_cast<void*>(&FakeSteamInput_ShowBindingPanel);
+    vtable[37] = reinterpret_cast<void*>(&FakeSteamInput_GetInputTypeForHandle);
+    vtable[38] = reinterpret_cast<void*>(&FakeSteamInput_GetControllerForGamepadIndex);
+    vtable[39] = reinterpret_cast<void*>(&FakeSteamInput_GetGamepadIndexForController);
+    vtable[40] = reinterpret_cast<void*>(&FakeSteamInput_GetStringForXboxOrigin);
+    vtable[42] = reinterpret_cast<void*>(&FakeSteamInput_GetActionOriginFromXboxOrigin);
+    vtable[43] = reinterpret_cast<void*>(&FakeSteamInput_TranslateActionOrigin);
+    vtable[44] = reinterpret_cast<void*>(&FakeSteamInput_GetDeviceBindingRevision);
+    vtable[45] = reinterpret_cast<void*>(&FakeSteamInput_GetRemotePlaySessionID);
+    vtable[46] = reinterpret_cast<void*>(&FakeSteamInput_GetSessionInputConfigurationSettings);
+    vtable[47] = reinterpret_cast<void*>(&FakeSteamInput_SetDualSenseTriggerEffect);
 }
 
 }  // namespace
@@ -5072,13 +5921,11 @@ extern "C" __declspec(dllexport) int SteamAPI_GetHSteamPipe() {
 
 extern "C" __declspec(dllexport) bool SteamAPI_Init() {
     LogLine("EXPORT SteamAPI_Init\n");
-    EnsureRealSteamInitialized();
     return true;
 }
 
 extern "C" __declspec(dllexport) bool SteamAPI_InitSafe() {
     LogLine("EXPORT SteamAPI_InitSafe\n");
-    EnsureRealSteamInitialized();
     return true;
 }
 
@@ -5241,8 +6088,6 @@ extern "C" __declspec(dllexport) void SteamAPI_RunCallbacks() {
             run(callback, event.payload.empty() ? nullptr : event.payload.data(), false, 0);
         }
     }
-    MaybeRetryRealSteamScheduled();
-    CallRealSteamRunCallbacks();
 }
 
 extern "C" __declspec(dllexport) void SteamAPI_Shutdown() {
@@ -5264,7 +6109,7 @@ extern "C" __declspec(dllexport) void SteamAPI_Shutdown() {
         std::lock_guard<std::mutex> lock(g_callbackMutex);
         g_callbackQueue.clear();
     }
-    ShutdownRealSteam();
+    FakeSteamInput_Shutdown(nullptr);
     LogLine("EXPORT SteamAPI_Shutdown complete\n");
 }
 
@@ -5285,16 +6130,9 @@ extern "C" __declspec(dllexport) void* SteamInternal_ContextInit(void* contextIn
 
 extern "C" __declspec(dllexport) void* SteamInternal_FindOrCreateUserInterface(
     int hSteamUser, const char* version) {
-    if (version && std::strcmp(version, "SteamInput006") == 0) {
-        if (void* realInput = AcquireRealSteamInput006()) {
-            LogLine("EXPORT FindOrCreateUserInterface user=%d version=%s -> %p (real SteamInput)\n",
-                    hSteamUser, version, realInput);
-            return realInput;
-        }
-    }
     (void)hSteamUser;
     FakeObject* object = GetOrCreateInterface(version);
-    LogLine("EXPORT FindOrCreateUserInterface version=%s -> %p\n",
+    LogLine("EXPORT FindOrCreateUserInterface user=%d version=%s -> %p\n", hSteamUser,
             version ? version : "(null)", static_cast<void*>(object));
     return object;
 }
@@ -5404,12 +6242,8 @@ static DWORD WINAPI ApplyGamePatchesThread(LPVOID) {
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_startTick = GetTickCount64();
-        g_nativeInputOnly = CommandLineRequestsNativeInput();
         EnsureInstallDir();
         LogLine("=== steam shim attached pid=%lu ===\n", GetCurrentProcessId());
-        if (g_nativeInputOnly) {
-            LogLine("NATIVE INPUT mode active; real SteamInput bridge disabled\n");
-        }
         PatchNetworkImports();
         HANDLE patchThread = CreateThread(nullptr, 0, ApplyGamePatchesThread, nullptr, 0, nullptr);
         if (patchThread) {
