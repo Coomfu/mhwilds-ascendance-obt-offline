@@ -10,6 +10,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../wilds_input.h"
+
 namespace {
 
 struct PeInfo {
@@ -150,6 +152,28 @@ std::wstring ReadEnvValueW(const wchar_t* name) {
     return value;
 }
 
+const wchar_t* CheckWildsInput(const std::wstring& workDir) {
+    if (!FileExistsW(workDir + wilds_input::manifest)) {
+        return L"missing_manifest";
+    }
+    const std::wstring apiPath = workDir + L"\\steam_api64.dll";
+    HMODULE api = LoadLibraryExW(apiPath.c_str(), nullptr,
+                                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!api) {
+        return L"missing_api";
+    }
+    wilds_input::SteamSession session;
+    const wchar_t* error = session.Load(api) ? session.Start() : L"missing_exports";
+    if (!error) {
+        if (!session.getInput()) {
+            error = L"missing_steaminput006";
+        }
+        session.shutdown();
+    }
+    FreeLibrary(api);
+    return error;
+}
+
 void AppendUtf8LineToFile(const std::wstring& path, const std::wstring& line) {
     HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
@@ -168,6 +192,23 @@ void AppendUtf8LineToFile(const std::wstring& path, const std::wstring& line) {
         WriteFile(file, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
     }
     CloseHandle(file);
+}
+
+std::wstring ConfigureControllerInput(const std::wstring& workDir, const std::wstring& log) {
+    const std::wstring overlay = ReadEnvValueW(L"SteamOverlayGameId");
+    const std::wstring inputId = std::to_wstring(wilds_input::appId);
+    SetEnvironmentVariableW(L"SteamAppId", inputId.c_str());
+    SetEnvironmentVariableW(L"SteamGameId", inputId.c_str());
+    SetEnvironmentVariableW(L"SteamOverlayGameId", inputId.c_str());
+    if (const wchar_t* reason = CheckWildsInput(workDir)) {
+        SetEnvironmentVariableW(L"SteamAppId", L"3065170");
+        SetEnvironmentVariableW(L"SteamGameId", L"3065170");
+        SetEnvironmentVariableW(L"SteamOverlayGameId", overlay.empty() ? nullptr : overlay.c_str());
+        AppendUtf8LineToFile(log, std::wstring(L"INJECT native_input reason=") + reason + L"\r\n");
+        return L"/HID/UseISteamInput:False";
+    }
+    AppendUtf8LineToFile(log, L"INJECT bridge_appid=" + inputId + L" manifest_exists=1\r\n");
+    return L"";
 }
 
 bool FindRemoteModule(HANDLE process, const std::wstring& moduleName, ULONG_PTR& baseOut) {
@@ -460,13 +501,13 @@ int wmain(int argc, wchar_t** argv) {
             L" SteamOverlayGameId=" +
             (inheritedOverlayGameId.empty() ? L"(unset)" : inheritedOverlayGameId) + L"\r\n");
 
-    SetEnvironmentVariableW(L"SteamAppId", L"3065170");
-    SetEnvironmentVariableW(L"SteamGameId", L"3065170");
     SetEnvironmentVariableW(L"MHWS_SHIM_LOG", shimLog.c_str());
 
-    const std::wstring gameArgs = L"/HID/UseISteamInput:False";
-    AppendUtf8LineToFile(shimLog, L"INJECT game_args=" + gameArgs + L"\r\n");
-    const std::wstring gameCommandLine = L"\"" + exePath + L"\" " + gameArgs;
+    const std::wstring gameArgs = ConfigureControllerInput(workDir, shimLog);
+    AppendUtf8LineToFile(shimLog, L"INJECT game_args=" +
+                         (gameArgs.empty() ? L"(none)" : gameArgs) + L"\r\n");
+    const std::wstring gameCommandLine = L"\"" + exePath + L"\"" +
+                                         (gameArgs.empty() ? L"" : L" " + gameArgs);
     std::vector<wchar_t> commandLine(gameCommandLine.begin(), gameCommandLine.end());
     commandLine.push_back(L'\0');
     STARTUPINFOW startup{};

@@ -62,12 +62,16 @@ Copy:
 ## What the Compiled Code Does
 
 - `Play_Offline.exe` starts `mhws_offline\inject_launcher.exe` and waits for it.
-- `inject_launcher.exe` starts `MonsterHunterWilds.exe` with
-  `/HID/UseISteamInput:False`, loads `mhws_steam_shim.dll` into that same
-  process, and redirects the game's in-memory `steam_api64.dll` import calls to
-  the compatibility DLL. The original `steam_api64.dll` on disk is not modified.
-- `mhws_steam_shim.dll` implements local offline Steam API responses, local save
-  mapping, in-process HTTP/WebSocket responses, and the game's native controller
-  input mode.
+- The launcher and shim share `wilds_input.h`. The launcher checks the demo's
+  `actionManifest\steam_input_manifest.vdf` and opens a short Steam API session
+  using the original `steam_api64.dll`. It checks the reported AppID (2246340)
+  and `SteamInput006`, then closes the session. If the check fails, it passes
+  `/HID/UseISteamInput:False` for native input. No Steam shortcut is required.
+- The launcher loads `mhws_steam_shim.dll` in the demo process and redirects
+  the demo's in-memory Steam API imports. The original DLL on disk is unchanged.
+- With Steam Input enabled, the shim verifies AppID 2246340 again and binds the
+  demo's action manifest when the game requests `SteamInput006`. Steam may
+  count this session as playtime for the full game. Offline HTTP/WebSocket
+  responses and demo save mapping (3065170) remain local.
 - The mod does not install a background service, start a local network server,
   modify `hosts`, install certificates, or upload user files.

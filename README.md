@@ -6,31 +6,43 @@
 
 ## 下载
 
-- 前往 [GitHub Releases](../../releases) 下载最新压缩包。
-- 将压缩包内容解压到 `MonsterHunterWilds.exe` 所在的 demo 根目录。
+- 在 [GitHub Releases](https://github.com/Coomfu/mhwilds-ascendance-obt-offline/releases) 下载发布包。要试用此分支的 Steam Input 功能，可直接从本分支复制 `Play_Offline.exe`、`Play_Offline.cmd`、`README.txt` 和整个 `mhws_offline\` 文件夹。
+- 将这些文件放到 `MonsterHunterWilds.exe` 所在目录。更新时请同时覆盖 `mhws_offline\` 内的启动器和 DLL。
 - 详细玩家说明同时附在包内的 `README.txt`。
 
 ## 快速开始
 
 1. 完全退出正在运行的游戏。
 2. 将压缩包全部内容解压到 demo 根目录，确保 `Play_Offline.exe`、`Play_Offline.cmd`、`mhws_offline\` 与 `MonsterHunterWilds.exe` 位于同一级目录。
-3. 双击 `Play_Offline.exe`（推荐），也可以双击 `Play_Offline.cmd`。
+3. 如需 Steam Input，请先登录 Steam。双击 `Play_Offline.exe`（推荐）或运行 `Play_Offline.cmd`，无需添加非 Steam 游戏。
 4. 等待约 40 秒进入标题画面，选择 **开始游戏** → **单人在线**。
 5. 如需排查问题，请查看 `mhws_offline\steam_shim_calls.log`。
 
-> 本 MOD 本身不需要 `dinput8.dll`，但可以与 REFramework 共存。不要直接启动 Steam 库中的原测试条目，测试期结束后 Steam 可能以“游戏尚未发行”为由拦截。需要从 Steam 大屏启动或配置手柄映射时，请把 `Play_Offline.exe` 添加为“非 Steam 游戏”。
+> 本 MOD 可以与 REFramework 共存。请使用 `Play_Offline.exe` 启动，Steam 库中的原测试条目可能提示“游戏尚未发行”。
 
 ## 手柄支持
 
-- 启动器会自动向游戏传入自带的本地手柄参数：`/HID/UseISteamInput:False`。
-- 游戏会跳过已被替换的 `SteamInput006` 路径，直接使用自身的本地输入模式（XInput / DirectInput / HID）。
-- 如需使用 Steam Input 映射或 DualSense 支持，可将 `Play_Offline.exe` 添加为 Steam 非 Steam 游戏后从 Steam 启动。
-- 日志启动阶段应出现：
+**直接运行 `Play_Offline.exe` 即可。** 启动器根据 Steam Input 是否可用自动选择手柄模式。已有的 Steam 快捷方式也可以继续使用。
 
-```text
-INJECT game_args=/HID/UseISteamInput:False
-NATIVE INPUT mode active; real SteamInput bridge disabled
-```
+| 启动前的状态 | 手柄模式 | 如何使用 |
+| --- | --- | --- |
+| Steam 已登录，账号有《怪物猎人 荒野》本体的有效许可，且启动检查通过 | Steam Input | 在 Steam 库中打开《荒野》本体的控制器布局进行改键。使用 DualSense 触摸板和陀螺仪时，请同时检查布局及游戏内体感设置。 |
+| Steam 已退出或启动检查未通过 | 本地输入 | 沿用 Demo 自带的手柄支持，无需购买本体。触摸板和陀螺仪功能可能受限。 |
+
+Steam Input 使用本体的 AppID `2246340`。Steam 可能显示本体正在运行并记录游玩时长。Demo 存档仍使用 `3065170`。启动器不会自动打开 Steam，切换模式需要重启 Demo。
+
+<details>
+<summary>如何确认当前手柄模式</summary>
+
+在 `mhws_offline\steam_shim_calls.log` 中查找以下记录。
+
+- `INJECT bridge_appid=2246340` 表示启动前检查通过。
+- `STEAM INPUT manifest bind source=real result=1` 表示游戏进程已取得 `SteamInput006`，Steam 接受了 Demo 的动作表 `actionManifest\steam_input_manifest.vdf`。
+- `INJECT native_input reason=...` 记录选择本地输入的原因。此时启动参数为 `/HID/UseISteamInput:False`。
+
+分享日志前请移除个人路径和账号信息。
+
+</details>
 
 ## REFramework / 模组加载器
 
@@ -43,9 +55,9 @@ NATIVE INPUT mode active; real SteamInput bridge disabled
 ## 工作原理
 
 - `Play_Offline.exe` 检查目录结构并启动 `mhws_offline\inject_launcher.exe`。
-- `inject_launcher.exe` 以本地手柄参数启动 `MonsterHunterWilds.exe`，在游戏进程内加载 `mhws_steam_shim.dll`，并重定向主程序导入表中的 Steam API 调用。
+- `inject_launcher.exe` 检查 Steam Input 是否可用，选择启动参数后启动 `MonsterHunterWilds.exe`，在游戏进程内加载 `mhws_steam_shim.dll`，并重定向主程序导入表中的 Steam API 调用。
 - `mhws_steam_shim.dll` 在进程内提供 Steam API 兼容、存档映射、离线 HTTP 回放、假 WebSocket，以及 demo 测试期限检查的兼容处理。
-- 所有兼容逻辑均在本机进程内完成：不依赖远程服务器，没有后台服务、本地监听端口、`hosts` 修改或证书安装，也不会上传用户文件。
+- 游戏的离线服务逻辑在本机进程内运行。Steam Input 模式会与本机 Steam 客户端通信。
 - 仅用于单人离线和已结束 demo 的兼容性研究，不具备真实联机功能。
 
 ## 存档位置
@@ -77,6 +89,7 @@ mhws_offline/
 source/
   build_all.cmd
   BUILDING.md
+  wilds_input.h
   launcher/
   steam_shim/
   portable/
@@ -101,7 +114,11 @@ build_all.cmd
 
 An in-process offline compatibility package for the ended *Monster Hunter Wilds: Ascendance* Steam OBT demo (AppID `3065170`).
 
-Download a Release archive, extract it into the demo root next to `MonsterHunterWilds.exe`, and run `Play_Offline.exe`. No local server, `hosts` edit, certificate installation, or modified `steam_api64.dll` is required. The launcher passes `/HID/UseISteamInput:False` so the game uses its native controller input path. Source code and build instructions are available in [`source/`](source/), and detailed player instructions are in `README.txt`.
+Copy `Play_Offline.exe`, `Play_Offline.cmd`, `README.txt` and the entire `mhws_offline` folder from this branch next to `MonsterHunterWilds.exe`. Run `Play_Offline.exe` directly. No non-Steam shortcut is required.
+
+For Steam Input, first sign in to Steam with an account licensed for Monster Hunter Wilds (AppID `2246340`). Edit the full game's controller layout in Steam. For DualSense touchpad and gyro support, check that layout and the in-game motion settings. Steam may show the full game as running and count playtime. Demo saves stay under AppID `3065170`.
+
+If Steam is closed or the startup check fails, the launcher selects native input with `/HID/UseISteamInput:False`. Native input works without a license for the full game. Touchpad and gyro support may be limited. Restart the demo to switch modes. See [build instructions](source/BUILDING.md) for details.
 
 ## 说明
 

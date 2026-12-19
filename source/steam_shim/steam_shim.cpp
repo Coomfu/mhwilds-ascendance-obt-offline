@@ -24,6 +24,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../wilds_input.h"
+
 extern "C" void steam_shim_dispatch_trampoline();
 
 namespace {
@@ -4520,372 +4522,38 @@ FakeObject* GetOrCreateInterface(const char* version) {
     return object;
 }
 
-using RealSteamInitFn = bool (__cdecl *)();
-using RealSteamVoidFn = void (__cdecl *)();
-using RealSteamSteamInputV006Fn = void* (__cdecl *)();
-using RealOutputDebugStringAFn = void (WINAPI *)(LPCSTR);
-using RealOutputDebugStringWFn = void (WINAPI *)(LPCWSTR);
-using SteamCreateInterfaceFn = void* (__cdecl *)(const char*, int*);
-using SteamCreatePipeFn = uint32_t (__fastcall *)(void*);
-using SteamConnectGlobalUserFn = uint32_t (__fastcall *)(void*, uint32_t);
-using SteamGetInterfaceFn = void* (__fastcall *)(void*, uint32_t, uint32_t, const char*);
-using SteamReleaseUserFn = void (__fastcall *)(void*, uint32_t, uint32_t);
-using SteamReleasePipeFn = void (__fastcall *)(void*, uint32_t);
-using SteamInputRunFrameFn = void (__fastcall *)(void*);
-
-RealOutputDebugStringAFn g_origRealOutputDebugStringA = nullptr;
-RealOutputDebugStringWFn g_origRealOutputDebugStringW = nullptr;
-
-void WINAPI HookRealOutputDebugStringA(LPCSTR text) {
-    if (text) {
-        std::string message(text);
-        while (!message.empty() && (message.back() == '\n' || message.back() == '\r')) {
-            message.pop_back();
-        }
-        if (!message.empty()) {
-            LogLine("REAL STEAM DBG: %s\n", message.c_str());
-        }
-    }
-    if (g_origRealOutputDebugStringA &&
-        g_origRealOutputDebugStringA != &HookRealOutputDebugStringA) {
-        g_origRealOutputDebugStringA(text);
-    }
-}
-
-void WINAPI HookRealOutputDebugStringW(LPCWSTR text) {
-    if (text) {
-        const std::string message = WideToUtf8(text);
-        if (!message.empty()) {
-            LogLine("REAL STEAM DBG(W): %s\n", message.c_str());
-        }
-    }
-    if (g_origRealOutputDebugStringW &&
-        g_origRealOutputDebugStringW != &HookRealOutputDebugStringW) {
-        g_origRealOutputDebugStringW(text);
-    }
-}
-
-void PatchRealDebugOutputImports(HMODULE module) {
-    if (!module) {
-        return;
-    }
-    auto* base = reinterpret_cast<BYTE*>(module);
-    auto* dosHeader = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
-    if (dosHeader->e_magic != IMAGE_DOS_SIGNATURE) {
-        return;
-    }
-    auto* ntHeaders = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dosHeader->e_lfanew);
-    if (ntHeaders->Signature != IMAGE_NT_SIGNATURE) {
-        return;
-    }
-    const auto& importDir =
-        ntHeaders->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (importDir.VirtualAddress == 0 || importDir.Size == 0) {
-        return;
-    }
-    auto* descriptor = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + importDir.VirtualAddress);
-    int installed = 0;
-    for (; descriptor->Name != 0; ++descriptor) {
-        const char* dllName = reinterpret_cast<const char*>(base + descriptor->Name);
-        if (_stricmp(dllName, "KERNEL32.dll") != 0 &&
-            _stricmp(dllName, "KERNELBASE.dll") != 0) {
-            continue;
-        }
-        const DWORD nameThunkRva =
-            descriptor->OriginalFirstThunk ? descriptor->OriginalFirstThunk : descriptor->FirstThunk;
-        auto* nameThunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + nameThunkRva);
-        auto* iatThunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + descriptor->FirstThunk);
-        for (; nameThunk->u1.Function != 0; ++nameThunk, ++iatThunk) {
-            if ((nameThunk->u1.Ordinal & IMAGE_ORDINAL_FLAG) != 0) {
-                continue;
-            }
-            auto* importByName =
-                reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + nameThunk->u1.AddressOfData);
-            const char* importName = reinterpret_cast<const char*>(importByName->Name);
-            void* replacement = nullptr;
-            RealOutputDebugStringAFn* aStorage = nullptr;
-            RealOutputDebugStringWFn* wStorage = nullptr;
-            if (std::strcmp(importName, "OutputDebugStringA") == 0) {
-                replacement = reinterpret_cast<void*>(&HookRealOutputDebugStringA);
-                aStorage = &g_origRealOutputDebugStringA;
-            } else if (std::strcmp(importName, "OutputDebugStringW") == 0) {
-                replacement = reinterpret_cast<void*>(&HookRealOutputDebugStringW);
-                wStorage = &g_origRealOutputDebugStringW;
-            } else {
-                continue;
-            }
-            void* original = reinterpret_cast<void*>(iatThunk->u1.Function);
-            if (original == replacement) {
-                continue;
-            }
-            DWORD oldProtect = 0;
-            if (!VirtualProtect(&iatThunk->u1.Function, sizeof(void*), PAGE_READWRITE,
-                                &oldProtect)) {
-                continue;
-            }
-            if (aStorage) {
-                *aStorage = reinterpret_cast<RealOutputDebugStringAFn>(original);
-            }
-            if (wStorage) {
-                *wStorage = reinterpret_cast<RealOutputDebugStringWFn>(original);
-            }
-            iatThunk->u1.Function = reinterpret_cast<ULONG_PTR>(replacement);
-            DWORD restoredProtect = 0;
-            VirtualProtect(&iatThunk->u1.Function, sizeof(void*), oldProtect,
-                           &restoredProtect);
-            ++installed;
-            LogLine("REAL STEAM debug hook installed %s in steam_api64 slot=%p old=%p new=%p\n",
-                    importName, &iatThunk->u1.Function, original, replacement);
-        }
-    }
-    if (installed > 0) {
-        LogLine("REAL STEAM debug hooks total=%d\n", installed);
-    }
-}
-
-std::wstring ReadSteamRegistryString(HKEY root, const wchar_t* subKey, const wchar_t* value) {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(root, subKey, 0, KEY_READ, &key) != ERROR_SUCCESS) {
-        return L"";
-    }
-    wchar_t buffer[1024]{};
-    DWORD type = 0;
-    DWORD size = sizeof(buffer);
-    const LONG rc = RegQueryValueExW(key, value, nullptr, &type,
-                                     reinterpret_cast<LPBYTE>(buffer), &size);
-    RegCloseKey(key);
-    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
-        return L"";
-    }
-    return std::wstring(buffer);
-}
-
-struct RealSteamBridge {
-    HMODULE module = nullptr;
-    RealSteamInitFn init = nullptr;
-    RealSteamVoidFn runCallbacks = nullptr;
-    RealSteamVoidFn shutdown = nullptr;
-    RealSteamSteamInputV006Fn steamInputV006 = nullptr;
-    bool probed = false;
-    bool tried = false;
-    bool ready = false;
-    int attempts = 0;
-    ULONGLONG lastAttemptTick = 0;
-    bool directAttempted = false;
-    bool directReady = false;
-    ULONGLONG directLastAttemptTick = 0;
-    HMODULE directModule = nullptr;
-    void* directClient = nullptr;
-    uint32_t directPipe = 0;
-    uint32_t directUser = 0;
-    void* directInput = nullptr;
-};
-
 std::mutex g_realSteamMutex;
-RealSteamBridge g_realSteam;
+wilds_input::SteamSession g_realSteam;
+bool g_realSteamReady = false;
+void* g_realInput = nullptr;
+ULONGLONG g_realSteamLastAttempt = 0;
 size_t g_realSteamNextRetry = 0;
 
-void ProbeRealSteamLocked() {
-    if (g_realSteam.probed) {
-        return;
-    }
-    g_realSteam.probed = true;
-    HMODULE module = GetModuleHandleW(L"steam_api64.dll");
-    if (!module) {
-        module = LoadLibraryW(L"steam_api64.dll");
-    }
-    if (!module) {
-        LogLine("REAL STEAM original module unavailable err=%lu\n", GetLastError());
-        return;
-    }
-    g_realSteam.module = module;
-    wchar_t modulePath[MAX_PATH]{};
-    const DWORD modulePathLen = GetModuleFileNameW(module, modulePath, MAX_PATH);
-    if (modulePathLen > 0) {
-        LogLine("REAL STEAM module path=%s\n", WideToUtf8(modulePath).c_str());
-    }
-    wchar_t envValue[512]{};
-    for (const wchar_t* name : {L"SteamAppId", L"SteamGameId", L"SteamOverlayGameId"}) {
-        const DWORD len = GetEnvironmentVariableW(name, envValue, 512);
-        LogLine("REAL STEAM env %s=%s\n", WideToUtf8(name).c_str(),
-                len > 0 && len < 512 ? WideToUtf8(envValue).c_str() : "(unset)");
-    }
-    PatchRealDebugOutputImports(module);
-    g_realSteam.init = reinterpret_cast<RealSteamInitFn>(
-        GetProcAddress(module, "SteamAPI_Init"));
-    g_realSteam.runCallbacks = reinterpret_cast<RealSteamVoidFn>(
-        GetProcAddress(module, "SteamAPI_RunCallbacks"));
-    g_realSteam.shutdown = reinterpret_cast<RealSteamVoidFn>(
-        GetProcAddress(module, "SteamAPI_Shutdown"));
-    g_realSteam.steamInputV006 = reinterpret_cast<RealSteamSteamInputV006Fn>(
-        GetProcAddress(module, "SteamAPI_SteamInput_v006"));
-    LogLine("REAL STEAM module=%p init=%p run=%p shutdown=%p input=%p\n",
-            static_cast<void*>(module), reinterpret_cast<void*>(g_realSteam.init),
-            reinterpret_cast<void*>(g_realSteam.runCallbacks),
-            reinterpret_cast<void*>(g_realSteam.shutdown),
-            reinterpret_cast<void*>(g_realSteam.steamInputV006));
-}
-
-HMODULE FindSteamClientModuleLocked() {
-    HMODULE module = GetModuleHandleW(L"steamclient64.dll");
-    if (module) {
-        return module;
-    }
-    std::wstring path = ReadSteamRegistryString(
-        HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"SteamClientDll64");
-    if (path.empty()) {
-        path = ReadSteamRegistryString(
-            HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"SteamClientDll");
-    }
-    if (!path.empty()) {
-        module = LoadLibraryW(path.c_str());
-        if (module) {
-            LogLine("REAL STEAM direct loaded steamclient from registry path\n");
-            return module;
-        }
-        LogLine("REAL STEAM direct registry steamclient load failed err=%lu\n", GetLastError());
-    }
-    const std::wstring steamPath =
-        ReadSteamRegistryString(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath");
-    if (!steamPath.empty()) {
-        const std::wstring candidate = steamPath + L"\\steamclient64.dll";
-        module = LoadLibraryW(candidate.c_str());
-        if (module) {
-            LogLine("REAL STEAM direct loaded steamclient from SteamPath\n");
-            return module;
-        }
-    }
-    module = LoadLibraryW(L"steamclient64.dll");
-    if (module) {
-        LogLine("REAL STEAM direct loaded steamclient from default search path\n");
-    }
-    return module;
-}
-
-bool TryDirectSteamInputLocked(bool force) {
-    if (g_nativeInputOnly) {
-        return false;
-    }
-    if (g_realSteam.directReady && g_realSteam.directInput) {
-        return true;
+bool EnsureRealSteamInitializedLocked() {
+    if (g_nativeInputOnly || g_realSteamReady) {
+        return g_realSteamReady;
     }
     const ULONGLONG now = GetTickCount64();
-    if (!force && g_realSteam.directAttempted &&
-        now - g_realSteam.directLastAttemptTick < 1000) {
+    if (g_realSteamLastAttempt && now - g_realSteamLastAttempt < 500) {
         return false;
     }
-    g_realSteam.directAttempted = true;
-    g_realSteam.directLastAttemptTick = now;
-    HMODULE module = g_realSteam.directModule;
-    if (!module) {
-        module = FindSteamClientModuleLocked();
-        g_realSteam.directModule = module;
-    }
-    if (!module) {
-        LogLine("REAL STEAM direct bridge: steamclient64.dll unavailable err=%lu\n",
-                GetLastError());
+    g_realSteamLastAttempt = now;
+    if (!g_realSteam.Load(GetModuleHandleW(L"steam_api64.dll"))) {
+        LogLine("REAL STEAM missing API exports\n");
         return false;
     }
-    auto createInterface = reinterpret_cast<SteamCreateInterfaceFn>(
-        GetProcAddress(module, "CreateInterface"));
-    if (!createInterface) {
-        LogLine("REAL STEAM direct bridge: CreateInterface missing err=%lu\n", GetLastError());
+    if (const wchar_t* error = g_realSteam.Start()) {
+        LogLine("REAL STEAM init failed reason=%s\n", WideToUtf8(error).c_str());
         return false;
     }
-    void* client = createInterface("SteamClient020", nullptr);
-    LogLine("REAL STEAM direct bridge CreateInterface(SteamClient020)=%p\n", client);
-    if (!client) {
-        return false;
-    }
-    auto** vtable = *reinterpret_cast<void***>(client);
-    if (!vtable || !vtable[0] || !vtable[2]) {
-        LogLine("REAL STEAM direct bridge: invalid ISteamClient vtable=%p\n",
-                static_cast<void*>(vtable));
-        return false;
-    }
-    const auto createPipe = reinterpret_cast<SteamCreatePipeFn>(vtable[0]);
-    const auto connectGlobal = reinterpret_cast<SteamConnectGlobalUserFn>(vtable[2]);
-    const uint32_t pipe = createPipe(client);
-    LogLine("REAL STEAM direct bridge CreateSteamPipe=%u\n", pipe);
-    if (pipe == 0) {
-        return false;
-    }
-    const uint32_t user = connectGlobal(client, pipe);
-    LogLine("REAL STEAM direct bridge ConnectToGlobalUser=%u\n", user);
-    if (user == 0) {
-        if (vtable[1]) {
-            reinterpret_cast<SteamReleasePipeFn>(vtable[1])(client, pipe);
-        }
-        return false;
-    }
-    void* input = nullptr;
-    if (vtable[38]) {
-        const auto getInput = reinterpret_cast<SteamGetInterfaceFn>(vtable[38]);
-        input = getInput(client, user, pipe, "SteamInput006");
-        LogLine("REAL STEAM direct bridge GetISteamInput(SteamInput006)=%p\n", input);
-    }
-    if (!input && vtable[12]) {
-        const auto getGeneric = reinterpret_cast<SteamGetInterfaceFn>(vtable[12]);
-        input = getGeneric(client, user, pipe, "SteamInput006");
-        LogLine("REAL STEAM direct bridge GetISteamGenericInterface(SteamInput006)=%p\n", input);
-    }
-    if (!input) {
-        if (vtable[4]) {
-            reinterpret_cast<SteamReleaseUserFn>(vtable[4])(client, pipe, user);
-        }
-        if (vtable[1]) {
-            reinterpret_cast<SteamReleasePipeFn>(vtable[1])(client, pipe);
-        }
-        return false;
-    }
-    g_realSteam.directClient = client;
-    g_realSteam.directPipe = pipe;
-    g_realSteam.directUser = user;
-    g_realSteam.directInput = input;
-    g_realSteam.directReady = true;
-    LogLine("REAL STEAM direct bridge ready input=%p pipe=%u user=%u\n", input, pipe, user);
+    g_realSteamReady = true;
+    LogLine("REAL STEAM SteamAPI_Init appid=%u ready=1\n", wilds_input::appId);
     return true;
 }
 
-bool EnsureRealSteamInitializedLocked(bool allowRetry) {
-    if (g_nativeInputOnly) {
-        return false;
-    }
-    if (g_realSteam.ready) {
-        return true;
-    }
-    const ULONGLONG now = GetTickCount64();
-    if (g_realSteam.tried) {
-        if (!allowRetry || now - g_realSteam.lastAttemptTick < 500) {
-            return false;
-        }
-    }
-    g_realSteam.tried = true;
-    g_realSteam.lastAttemptTick = now;
-    ++g_realSteam.attempts;
-    ProbeRealSteamLocked();
-    if (!g_realSteam.init || !g_realSteam.steamInputV006) {
-        if (g_realSteam.attempts <= 24) {
-            LogLine("REAL STEAM required exports missing; SteamInput uses offline stub\n");
-        }
-        return false;
-    }
-    const bool ok = g_realSteam.init();
-    g_realSteam.ready = ok;
-    if (ok || g_realSteam.attempts <= 24) {
-        LogLine("REAL STEAM SteamAPI_Init attempt=%d -> %d\n", g_realSteam.attempts,
-                ok ? 1 : 0);
-    }
-    if (!ok && g_realSteam.attempts <= 24) {
-        LogLine("REAL STEAM init failed attempt=%d steamclient=%p\n", g_realSteam.attempts,
-                static_cast<void*>(FindSteamClientModuleLocked()));
-    }
-    return ok;
-}
-
-bool EnsureRealSteamInitialized(bool allowRetry = true) {
+void EnsureRealSteamInitialized() {
     std::lock_guard<std::mutex> lock(g_realSteamMutex);
-    return EnsureRealSteamInitializedLocked(allowRetry);
+    EnsureRealSteamInitializedLocked();
 }
 
 void MaybeRetryRealSteamScheduled() {
@@ -4896,7 +4564,7 @@ void MaybeRetryRealSteamScheduled() {
         3000, 8000, 15000, 25000, 35000, 42000, 50000, 65000, 90000, 120000,
     };
     std::lock_guard<std::mutex> lock(g_realSteamMutex);
-    if (g_realSteam.ready) {
+    if (g_realSteamReady) {
         return;
     }
     const size_t count = sizeof(kRetryMs) / sizeof(kRetryMs[0]);
@@ -4906,107 +4574,52 @@ void MaybeRetryRealSteamScheduled() {
     const ULONGLONG elapsed = g_startTick ? (GetTickCount64() - g_startTick) : 0;
     while (g_realSteamNextRetry < count && elapsed >= kRetryMs[g_realSteamNextRetry]) {
         const size_t index = g_realSteamNextRetry++;
-        const bool ok = EnsureRealSteamInitializedLocked(true);
+        const bool ok = EnsureRealSteamInitializedLocked();
         LogLine("REAL STEAM scheduled retry index=%zu elapsed=%llums -> %d\n", index, elapsed,
                 ok ? 1 : 0);
     }
 }
 
-void* GetRealSteamInput006() {
-    std::lock_guard<std::mutex> lock(g_realSteamMutex);
-    if (g_realSteam.ready && g_realSteam.steamInputV006) {
-        return g_realSteam.steamInputV006();
-    }
-    if (g_realSteam.directReady && g_realSteam.directInput) {
-        return g_realSteam.directInput;
-    }
-    return nullptr;
-}
-
 void* AcquireRealSteamInput006() {
-    if (g_nativeInputOnly) {
+    std::lock_guard<std::mutex> lock(g_realSteamMutex);
+    if (!EnsureRealSteamInitializedLocked()) {
         return nullptr;
     }
-    std::lock_guard<std::mutex> lock(g_realSteamMutex);
-    if (!g_realSteam.ready) {
-        EnsureRealSteamInitializedLocked(true);
+    if (!g_realInput) {
+        g_realInput = g_realSteam.getInput();
+        if (g_realInput) {
+            const std::string path = WideToUtf8(g_installDirW + wilds_input::manifest);
+            const bool bound = g_realSteam.setManifest(g_realInput, path.c_str());
+            LogLine("STEAM INPUT manifest bind source=real result=%d\n", bound ? 1 : 0);
+        }
     }
-    if (g_realSteam.ready && g_realSteam.steamInputV006) {
-        return g_realSteam.steamInputV006();
-    }
-    if (!g_realSteam.directReady) {
-        TryDirectSteamInputLocked(false);
-    }
-    if (g_realSteam.directReady && g_realSteam.directInput) {
-        return g_realSteam.directInput;
-    }
-    return nullptr;
+    return g_realInput;
 }
 
 void CallRealSteamRunCallbacks() {
     if (g_nativeInputOnly) {
         return;
     }
-    RealSteamVoidFn callback = nullptr;
-    bool realReady = false;
-    void* directInput = nullptr;
+    decltype(g_realSteam.runCallbacks) callback = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_realSteamMutex);
-        realReady = g_realSteam.ready;
-        callback = realReady ? g_realSteam.runCallbacks : nullptr;
-        directInput = g_realSteam.directReady ? g_realSteam.directInput : nullptr;
-    }
-    if (realReady && callback) {
-        callback();
-        return;
-    }
-    if (directInput) {
-        void** vtable = *reinterpret_cast<void***>(directInput);
-        if (vtable && vtable[2]) {
-            reinterpret_cast<SteamInputRunFrameFn>(vtable[2])(directInput);
+        if (g_realSteamReady) {
+            callback = g_realSteam.runCallbacks;
         }
+    }
+    if (callback) {
+        callback();
     }
 }
 
 void ShutdownRealSteam() {
-    if (g_nativeInputOnly) {
-        return;
+    std::lock_guard<std::mutex> lock(g_realSteamMutex);
+    if (g_realSteamReady) {
+        g_realInput = nullptr;
+        g_realSteamReady = false;
+        g_realSteam.shutdown();
+        LogLine("REAL STEAM Shutdown complete\n");
     }
-    RealSteamVoidFn shutdown = nullptr;
-    bool realReady = false;
-    void* directClient = nullptr;
-    uint32_t directPipe = 0;
-    uint32_t directUser = 0;
-    {
-        std::lock_guard<std::mutex> lock(g_realSteamMutex);
-        realReady = g_realSteam.ready;
-        if (realReady) {
-            shutdown = g_realSteam.shutdown;
-            g_realSteam.ready = false;
-        }
-        if (g_realSteam.directReady) {
-            directClient = g_realSteam.directClient;
-            directPipe = g_realSteam.directPipe;
-            directUser = g_realSteam.directUser;
-            g_realSteam.directReady = false;
-        }
-    }
-    if (realReady && shutdown) {
-        shutdown();
-    }
-    if (directClient && directPipe) {
-        auto** vtable = *reinterpret_cast<void***>(directClient);
-        if (vtable) {
-            if (directUser && vtable[4]) {
-                reinterpret_cast<SteamReleaseUserFn>(vtable[4])(directClient, directPipe,
-                                                               directUser);
-            }
-            if (vtable[1]) {
-                reinterpret_cast<SteamReleasePipeFn>(vtable[1])(directClient, directPipe);
-            }
-        }
-    }
-    LogLine("REAL STEAM Shutdown complete\n");
 }
 
 }  // namespace
